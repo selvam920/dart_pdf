@@ -40,7 +40,14 @@ class GlyphIterator {
             (flags!['ignoreLigatures']! && glyph.isLigature) ||
             (markAttachmentType > 0 &&
                 glyph.isMark &&
-                glyph.markAttachmentType != markAttachmentType));
+                glyph.markAttachmentType != markAttachmentType) ||
+            (flags!['useMarkFilteringSet']! &&
+                glyph.isMark &&
+                !(font.gdef?.isInMarkGlyphSet(
+                      options!.markFilteringSet ?? 0xFFFF,
+                      glyph.id,
+                    ) ??
+                    true)));
   }
 
   GlyphInfo? move(int dir) {

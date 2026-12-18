@@ -26,6 +26,7 @@ import '../options.dart';
 import 'bidi_utils.dart' as bidi;
 import 'font_metrics.dart';
 import 'gdef_parser.dart';
+import 'gpos_parser.dart';
 import 'gsub_parser.dart';
 
 enum TtfParserName {
@@ -167,9 +168,6 @@ class TtfParser {
 
       if (tableOffsets.containsKey(gsub_table)) {
         _parseGsub();
-      }
-      if (tableOffsets.containsKey(gpos_table)) {
-        _parseGpos();
       }
 
       if (tableOffsets.containsKey(gdef_table)) {
@@ -718,7 +716,28 @@ class TtfParser {
     gsub = GsubTableParser(data: bytes, startPosition: basePosition);
   }
 
-  void _parseGpos() {}
+  bool _gposParsed = false;
+  GposTable? _gpos;
+
+  /// The GPOS table, read on first use: only shaped text is positioned. Null
+  /// when the font has none or it cannot be read.
+  GposTable? get gpos {
+    if (!_gposParsed) {
+      _gposParsed = true;
+      final start = tableOffsets[gpos_table];
+      if (start != null) {
+        try {
+          _gpos = GposTable.parse(bytes, start);
+        } catch (e) {
+          assert(() {
+            print('Unable to read the GPOS table of $fontName: $e');
+            return true;
+          }());
+        }
+      }
+    }
+    return _gpos;
+  }
 
   void _parseGdef() {
     final basePosition = tableOffsets[gdef_table]!;

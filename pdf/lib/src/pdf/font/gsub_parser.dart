@@ -258,8 +258,9 @@ class Lookup {
 
     int? markFilteringSet;
     if (lookupFlag.flags['useMarkFilteringSet'] == true) {
-      markFilteringSet = data.getUint16(offset + pointer);
-      pointer += 2;
+      // It follows the subtable offsets.
+      markFilteringSet = data.getUint16(offset + 6 + subTableCount * 2);
+      lookupFlag.markFilteringSet = markFilteringSet;
     }
 
     return Lookup(
@@ -278,6 +279,10 @@ class LookupFlag {
   final int markAttachmentType;
   final int bitFlag;
   final Map<String, bool> flags;
+
+  /// The GDEF mark glyph set of the lookup, when `useMarkFilteringSet` is
+  /// set: marks outside it are skipped.
+  int? markFilteringSet;
 
   static LookupFlag parse(ByteData data, int offset) {
     final markAttachmentType = data.getUint8(offset + 1);

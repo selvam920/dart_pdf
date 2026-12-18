@@ -329,7 +329,12 @@ See https://github.com/DavBfr/dart_pdf/wiki/Fonts-Management
   String toString() => 'Font($fontName)';
 
   /// Draw some text
-  void putText(PdfStream stream, String text) {
+  ///
+  /// The text is written inside the array of a `TJ` operator. A font that
+  /// positions glyphs vertically closes and reopens that array around them,
+  /// so it needs the font [size] and the text [rise] in effect; without a
+  /// [size] vertical positioning is skipped.
+  void putText(PdfStream stream, String text, {double? size, double rise = 0}) {
     try {
       PdfString(
         latin1.encode(text),

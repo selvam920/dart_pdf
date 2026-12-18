@@ -225,16 +225,17 @@ class PdfTtfFont extends PdfFont {
   }
 
   @override
-  void putText(PdfStream stream, String text) {
+  void putText(PdfStream stream, String text, {double? size, double rise = 0}) {
     if (!_useType0) {
       // Without the return the simple encoding is emitted and then the hex CID
       // string is appended on top of it, corrupting the text.
-      return super.putText(stream, text);
+      return super.putText(stream, text, size: size, rise: rise);
     }
 
     var charIndexes = getCharIndexes(text.runes);
     final codepoints = text.runes.toList();
     charIndexes = indicShaper(charIndexes, font, codepoints);
+    final positions = indicPositions(font, charIndexes, codepoints);
 
     // The CIDs written below are glyph indexes, so /ToUnicode has to be told
     // separately what text each one came from. Shaping can merge or reorder
@@ -246,7 +247,39 @@ class PdfTtfFont extends PdfFont {
     _syncCmapIndex();
     const hex = '0123456789abcdef';
 
-    stream.putByte(0x3c);
+    // GPOS moves glyphs away from where their advances put them. A TJ number
+    // moves the pen left by thousandths of an em, so a glyph is shifted right
+    // by a negative number before it and the pen brought back after it,
+    // corrected for any change to its advance. A vertical shift needs the
+    // text rise, which cannot change inside a TJ array.
+    final scale = 1000 / font.unitsPerEm;
+    var inHex = false;
+    var adjust = 0.0;
+
+    void closeHex() {
+      if (inHex) {
+        stream.putByte(0x3e);
+        inHex = false;
+      }
+    }
+
+    void flushAdjust() {
+      if (adjust.abs() > 1e-6) {
+        closeHex();
+        stream.putByte(0x20);
+        PdfNum(adjust).output(this, stream);
+        stream.putByte(0x20);
+      }
+      adjust = 0;
+    }
+
+    void setRise(double value) {
+      closeHex();
+      stream.putString(']TJ ');
+      PdfNum(value).output(this, stream);
+      stream.putString(' Ts [');
+    }
+
     for (var i = 0; i < charIndexes.length; i++) {
       final glyph = charIndexes[i];
       var cid = _cidByGlyph[glyph];
@@ -265,6 +298,20 @@ class PdfTtfFont extends PdfFont {
         }
       }
 
+      final position = positions?[i];
+      final raised = position != null && position.yOffset != 0 && size != null;
+      if (position != null) {
+        adjust -= position.xOffset * scale;
+      }
+      flushAdjust();
+      if (raised) {
+        setRise(rise + position.yOffset * size / font.unitsPerEm);
+      }
+
+      if (!inHex) {
+        stream.putByte(0x3c);
+        inHex = true;
+      }
       // Encode the two-byte CID directly, without creating a string and a
       // Latin-1 byte list for every character in long text exports.
       stream
@@ -272,8 +319,22 @@ class PdfTtfFont extends PdfFont {
         ..putByte(hex.codeUnitAt((cid >> 8) & 0xf))
         ..putByte(hex.codeUnitAt((cid >> 4) & 0xf))
         ..putByte(hex.codeUnitAt(cid & 0xf));
+
+      if (raised) {
+        setRise(rise);
+      }
+      if (position != null) {
+        adjust += position.xOffset * scale;
+        if (position.xAdvance != position.fontAdvance) {
+          // The viewer advances by the width declared in /W.
+          final width = (glyphMetrics(glyph, true).advanceWidth * 1000.0)
+              .toInt();
+          adjust += width - position.xAdvance * scale;
+        }
+      }
     }
-    stream.putByte(0x3e);
+    flushAdjust();
+    closeHex();
   }
 
   @override
@@ -285,8 +346,19 @@ class PdfTtfFont extends PdfFont {
     var charIndexes = getCharIndexes(s.runes);
     final codepoints = s.runes.toList();
     charIndexes = indicShaper(charIndexes, font, codepoints);
+    final positions = indicPositions(font, charIndexes, codepoints);
 
-    final metrics = charIndexes.map((g) => glyphMetrics(g, true));
+    final metrics = <PdfFontMetrics>[
+      for (var i = 0; i < charIndexes.length; i++)
+        if (positions == null ||
+            positions[i].xAdvance == positions[i].fontAdvance)
+          glyphMetrics(charIndexes[i], true)
+        else
+          glyphMetrics(
+            charIndexes[i],
+            true,
+          ).copyWith(advanceWidth: positions[i].xAdvance / font.unitsPerEm),
+    ];
     return PdfFontMetrics.append(metrics, letterSpacing: letterSpacing);
   }
 

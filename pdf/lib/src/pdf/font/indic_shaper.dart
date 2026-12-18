@@ -1,4 +1,5 @@
 import 'glyph_iterator.dart';
+import 'gpos_processor.dart';
 import 'gsub_parser.dart';
 import 'ot_processor.dart';
 import 'ttf_parser.dart';
@@ -584,13 +585,21 @@ const _scriptTags = <String, List<String>>{
 /// with its own lookups. They are picked through the script's language system
 /// as a shaper does: its v2 tag, then its old tag, then `DFLT`. Without a match
 /// every record is used, the last one of a tag winning.
-Map<String, FeatureRecord> getFeatureMap(TtfParser font, [String lang = '']) {
-  final gsub = font.gsub!;
-  final records = gsub.featureList.featureRecords;
+Map<String, FeatureRecord> getFeatureMap(TtfParser font, [String lang = '']) =>
+    featuresForScript(font.gsub!.scriptList, font.gsub!.featureList, lang);
+
+/// The features of [lang]'s script in a GSUB or GPOS table, by tag, as
+/// described for [getFeatureMap].
+Map<String, FeatureRecord> featuresForScript(
+  ScriptList scriptList,
+  FeatureList featureList,
+  String lang,
+) {
+  final records = featureList.featureRecords;
 
   LangSysTable? langSys;
   for (final tag in [...?_scriptTags[lang], 'DFLT']) {
-    for (final script in gsub.scriptList.scriptRecords) {
+    for (final script in scriptList.scriptRecords) {
       if (script.tag == tag) {
         langSys = script.scriptTable.defaultLangSys;
         break;
@@ -618,6 +627,51 @@ Map<String, FeatureRecord> getFeatureMap(TtfParser font, [String lang = '']) {
     }
   }
   return features;
+}
+
+final _positionCache = Expando<Map<String, List<GlyphPosition>>>(
+  'indicShaper.positions',
+);
+final _gposFeatureCache = Expando<Map<String, Map<String, FeatureRecord>>>(
+  'indicShaper.gpos',
+);
+
+/// Where to draw [glyphs], shaped by [indicShaper] for the script of
+/// [codepoints]: GPOS mark attachment, distances and kerning, in font units.
+///
+/// Null when the text is not in a supported Indic script or the font has no
+/// GPOS table; the glyphs then use their advances unchanged. The returned
+/// list is shared with the cache. Callers must not modify it.
+List<GlyphPosition>? indicPositions(
+  TtfParser font,
+  List<int> glyphs,
+  List<int> codepoints,
+) {
+  final lang = getLangForText(codepoints);
+  final gpos = font.gpos;
+  if (!isIndicShaperSupported(lang) || gpos == null || glyphs.isEmpty) {
+    return null;
+  }
+
+  final cache = _positionCache[font] ??= <String, List<GlyphPosition>>{};
+  final key = '$lang:${String.fromCharCodes(glyphs)}';
+  final cached = cache[key];
+  if (cached != null) {
+    return cached;
+  }
+
+  final byLang = _gposFeatureCache[font] ??=
+      <String, Map<String, FeatureRecord>>{};
+  final features = byLang[lang] ??= featuresForScript(
+    gpos.scriptList,
+    gpos.featureList,
+    lang,
+  );
+  final positions = positionGlyphs(font, gpos, glyphs, features);
+  if (cache.length < _shapeCacheLimit) {
+    cache[key] = positions;
+  }
+  return positions;
 }
 
 /// The Indic script a single codepoint belongs to, or an empty string when it

@@ -614,7 +614,7 @@ class PdfGraphics {
     }());
 
     _buf.putString('[');
-    font.putText(_buf, s);
+    font.putText(_buf, s, size: size, rise: rise ?? 0);
     _buf.putString(']TJ ');
 
     assert(() {
@@ -681,7 +681,7 @@ class PdfGraphics {
         cursor = span.x;
       }
       _buf.putString('[');
-      span.font.putText(_buf, span.text);
+      span.font.putText(_buf, span.text, size: span.size, rise: span.rise);
       _buf.putString(']TJ ');
     }
     if (rise != 0) {
