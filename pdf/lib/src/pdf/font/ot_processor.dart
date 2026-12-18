@@ -44,8 +44,11 @@ class OTProcessor {
   }
 
   dynamic match<T>(
-      int sequenceIndex, List<T> sequence, Function(T, GlyphInfo) fn,
-      [List<int>? matched]) {
+    int sequenceIndex,
+    List<T> sequence,
+    Function(T, GlyphInfo) fn, [
+    List<int>? matched,
+  ]) {
     final pos = glyphIterator.index;
     var glyph = glyphIterator.increment(sequenceIndex);
     var idx = 0;
@@ -68,7 +71,10 @@ class OTProcessor {
 
   dynamic sequenceMatches(int sequenceIndex, List<int> sequence) {
     return match<int>(
-        sequenceIndex, sequence, (component, glyph) => component == glyph.id);
+      sequenceIndex,
+      sequence,
+      (component, glyph) => component == glyph.id,
+    );
   }
 
   dynamic sequenceMatchIndices(int sequenceIndex, List<int> sequence) {
@@ -80,18 +86,29 @@ class OTProcessor {
   }
 
   dynamic coverageSequenceMatches(int sequenceIndex, List<Coverage> sequence) {
-    return match<Coverage>(sequenceIndex, sequence,
-        (coverage, glyph) => getCoverageIndex(coverage, glyph.id) >= 0);
+    return match<Coverage>(
+      sequenceIndex,
+      sequence,
+      (coverage, glyph) => getCoverageIndex(coverage, glyph.id) >= 0,
+    );
   }
 
   dynamic classSequenceMatches(
-      int sequenceIndex, List<int> sequence, ClassDef classDef) {
-    return match<int>(sequenceIndex, sequence,
-        (classID, glyph) => classID == getClassID(glyph.id, classDef));
+    int sequenceIndex,
+    List<int> sequence,
+    ClassDef classDef,
+  ) {
+    return match<int>(
+      sequenceIndex,
+      sequence,
+      (classID, glyph) => classID == getClassID(glyph.id, classDef),
+    );
   }
 
   List<Lookup> lookupsForFeatures(
-      List<String> stage, Map<String, FeatureRecord> features) {
+    List<String> stage,
+    Map<String, FeatureRecord> features,
+  ) {
     final lookups = <Lookup>[];
     for (var s in stage) {
       final feature = features[s];
@@ -154,17 +171,21 @@ class OTProcessor {
     if (lookupType == 1) {
       // Single Substitution
       return doSingleSubstitution(table);
+    } else if (lookupType == 2) {
+      // Multiple Substitution
+      return doMultipleSubstitution(table);
     } else if (lookupType == 4) {
       // Ligature Substitution
       return doLigatureSubstitution(table);
-    } else if (lookupType == 6) {
-      // Chaining Contextual Substitution
+    } else if (lookupType == 5 || lookupType == 6) {
+      // Contextual and Chaining Contextual Substitution: a contextual
+      // subtable is parsed as a chaining one without backtrack or lookahead.
       return doChainingSubstitution(table);
     }
     return false;
   }
 
-/* Single Substitution */
+  /* Single Substitution */
 
   bool doSingleSubstitution(dynamic table) {
     if (table is SingleSubstitution) {
@@ -183,7 +204,36 @@ class OTProcessor {
     return true;
   }
 
-/* Ligature Substitution */
+  /* Multiple Substitution */
+
+  bool doMultipleSubstitution(dynamic table) {
+    if (table is! MultipleSubstitutionSubTable) {
+      return false;
+    }
+    final index = getCoverageIndex(table.coverage);
+    if (index == -1 || index >= table.sequences.length) {
+      return false;
+    }
+
+    final sequence = table.sequences[index];
+    final position = glyphIterator.index;
+    final glyphs = List<GlyphInfo>.from(glyphIterator.glyphs)
+      ..replaceRange(position, position + 1, [
+        for (final id in sequence)
+          GlyphInfo(font, id)
+            ..substituted = true
+            ..isMultiplied = sequence.length > 1,
+      ]);
+    glyphIterator.glyphs = glyphs;
+
+    // Step over the glyphs just produced, so this lookup does not apply to
+    // its own output: the caller advances by one more. An empty sequence
+    // deletes the glyph, and the next one now sits at this position.
+    glyphIterator.index = position + sequence.length - 1;
+    return true;
+  }
+
+  /* Ligature Substitution */
 
   bool doLigatureSet(LigatureSet ligature) {
     for (final l in ligature.ligatures) {
@@ -229,7 +279,7 @@ class OTProcessor {
     return false;
   }
 
-/* Chaining Substitution */
+  /* Chaining Substitution */
 
   bool doChainingSubstitution(dynamic table) {
     if (table is ChainingContext) {
@@ -238,7 +288,8 @@ class OTProcessor {
         if (index == -1) {
           return false;
         }
-        final set = table.chainRuleSets?[index];
+        final sets = table.chainRuleSets;
+        final set = sets != null && index < sets.length ? sets[index] : null;
         if (set != null) {
           for (var rule in set.chainRules) {
             if (sequenceMatches(rule.backtrack.length * -1, rule.backtrack) &&
@@ -254,27 +305,38 @@ class OTProcessor {
         }
         final index = getClassID(glyphIterator.cur.id, table.inputClassDef!);
         if (index != -1) {
-          final set = table.chainClassSet?[index];
+          final sets = table.chainClassSet;
+          final set = sets != null && index < sets.length ? sets[index] : null;
           if (set == null) {
             return false;
           }
 
           for (var rule in set.chainRules) {
-            if (classSequenceMatches(rule.backtrack.length * -1, rule.backtrack,
-                    table.backtrackClassDef!) &&
+            if (classSequenceMatches(
+                  rule.backtrack.length * -1,
+                  rule.backtrack,
+                  table.backtrackClassDef!,
+                ) &&
                 classSequenceMatches(1, rule.input, table.inputClassDef!) &&
-                classSequenceMatches(1 + rule.input.length, rule.lookahead,
-                    table.lookaheadClassDef!)) {
+                classSequenceMatches(
+                  1 + rule.input.length,
+                  rule.lookahead,
+                  table.lookaheadClassDef!,
+                )) {
               return applyLookupList(rule.lookupRecords);
             }
           }
         }
       } else if (table.substFormat == 3) {
-        if (coverageSequenceMatches(table.backtrackGlyphCount! * -1,
-                table.backtrackCoverage ?? []) &&
+        if (coverageSequenceMatches(
+              table.backtrackGlyphCount! * -1,
+              table.backtrackCoverage ?? [],
+            ) &&
             coverageSequenceMatches(0, table.inputCoverage!) &&
             coverageSequenceMatches(
-                table.inputGlyphCount!, table.lookaheadCoverage ?? [])) {
+              table.inputGlyphCount!,
+              table.lookaheadCoverage ?? [],
+            )) {
           return applyLookupList(table.lookupRecords!);
         }
       }

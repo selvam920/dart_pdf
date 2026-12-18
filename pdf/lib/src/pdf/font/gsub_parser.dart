@@ -185,7 +185,10 @@ class FeatureTable {
       lookupListIndexes.add(data.getUint16(offset + 4 + (i * 2)));
     }
     return FeatureTable(
-        featureParamsOffset, lookupListIndexes, lookupIndexCount);
+      featureParamsOffset,
+      lookupListIndexes,
+      lookupIndexCount,
+    );
   }
 }
 
@@ -200,11 +203,13 @@ class FeatureList {
     final featureRecords = <FeatureRecord>[];
 
     for (var i = 0; i < featureCount; i++) {
-      featureRecords.add(FeatureRecord.parse(
-        data,
-        featureRecordOffset,
-        header.featureListOffset,
-      ));
+      featureRecords.add(
+        FeatureRecord.parse(
+          data,
+          featureRecordOffset,
+          header.featureListOffset,
+        ),
+      );
       featureRecordOffset += 6;
     }
 
@@ -335,7 +340,8 @@ class SingleSubstitution {
       }
     } else {
       throw UnsupportedError(
-          'Unsupported SingleSubstitution format: $substFormat');
+        'Unsupported SingleSubstitution format: $substFormat',
+      );
     }
 
     return SingleSubstitution(
@@ -350,30 +356,41 @@ class SingleSubstitution {
   }
 }
 
+/// Multiple substitution (lookup type 2): one glyph becomes a sequence.
 class MultipleSubstitutionSubTable {
-  MultipleSubstitutionSubTable(this.substFormat, this.coverageOffset,
-      this.sequenceCount, this.sequenceOffsets);
+  MultipleSubstitutionSubTable(this.substFormat, this.coverage, this.sequences);
   final int substFormat;
-  final int coverageOffset;
-  final int sequenceCount;
-  final List<int> sequenceOffsets;
+  final Coverage coverage;
+
+  /// The replacement of the glyph at each coverage index.
+  final List<List<int>> sequences;
+
+  int get pointer => 0;
 
   static MultipleSubstitutionSubTable parse(ByteData data, int offset) {
     final substFormat = data.getUint16(offset);
-    final coverageOffset = data.getUint16(offset + 2);
+    final coverage = Coverage.parse(data, offset + data.getUint16(offset + 2));
     final sequenceCount = data.getUint16(offset + 4);
-    final sequenceOffsets = <int>[];
+    final sequences = <List<int>>[];
     for (var i = 0; i < sequenceCount; i++) {
-      sequenceOffsets.add(data.getUint16(offset + 6 + (i * 2)));
+      final sequenceOffset = offset + data.getUint16(offset + 6 + i * 2);
+      final glyphCount = data.getUint16(sequenceOffset);
+      sequences.add([
+        for (var j = 0; j < glyphCount; j++)
+          data.getUint16(sequenceOffset + 2 + j * 2),
+      ]);
     }
-    return MultipleSubstitutionSubTable(
-        substFormat, coverageOffset, sequenceCount, sequenceOffsets);
+    return MultipleSubstitutionSubTable(substFormat, coverage, sequences);
   }
 }
 
 class AlternateSubstitutionSubTable {
-  AlternateSubstitutionSubTable(this.substFormat, this.coverageOffset,
-      this.alternateSetCount, this.alternateSetOffsets);
+  AlternateSubstitutionSubTable(
+    this.substFormat,
+    this.coverageOffset,
+    this.alternateSetCount,
+    this.alternateSetOffsets,
+  );
   final int substFormat;
   final int coverageOffset;
   final int alternateSetCount;
@@ -388,7 +405,11 @@ class AlternateSubstitutionSubTable {
       alternateSetOffsets.add(data.getUint16(offset + 6 + (i * 2)));
     }
     return AlternateSubstitutionSubTable(
-        substFormat, coverageOffset, alternateSetCount, alternateSetOffsets);
+      substFormat,
+      coverageOffset,
+      alternateSetCount,
+      alternateSetOffsets,
+    );
   }
 }
 
@@ -577,40 +598,147 @@ class RangeRecord {
   }
 }
 
-class ContextualSubstitutionSubTable {
-  ContextualSubstitutionSubTable(this.substFormat, this.coverageOffset,
-      [this.subRuleSetOffsets, this.subClassSetCount, this.subClassSetOffsets]);
-  final int substFormat;
-  final int coverageOffset;
-  final List<int>? subRuleSetOffsets;
-  final int? subClassSetCount;
-  final List<int>? subClassSetOffsets;
+/// Contextual substitution (lookup type 5).
+///
+/// A contextual rule is a chaining rule with neither backtrack nor lookahead,
+/// so it is read into a [ChainingContext] and applied by the same code.
+ChainingContext parseContextualSubstitution(ByteData data, int offset) {
+  final substFormat = data.getUint16(offset);
 
-  static ContextualSubstitutionSubTable parse(ByteData data, int offset) {
-    final substFormat = data.getUint16(offset);
-    final coverageOffset = data.getUint16(offset + 2);
-
-    if (substFormat == 1) {
-      final subRuleSetCount = data.getUint16(offset + 4);
-      final subRuleSetOffsets = <int>[];
-      for (var i = 0; i < subRuleSetCount; i++) {
-        subRuleSetOffsets.add(data.getUint16(offset + 6 + (i * 2)));
-      }
-      return ContextualSubstitutionSubTable(
-          substFormat, coverageOffset, subRuleSetOffsets);
-    } else if (substFormat == 2) {
-      final subClassSetCount = data.getUint16(offset + 4);
-      final subClassSetOffsets = <int>[];
-      for (var i = 0; i < subClassSetCount; i++) {
-        subClassSetOffsets.add(data.getUint16(offset + 6 + (i * 2)));
-      }
-      return ContextualSubstitutionSubTable(substFormat, coverageOffset, null,
-          subClassSetCount, subClassSetOffsets);
-    } else {
-      throw UnsupportedError(
-          'Unsupported ContextualSubstitutionSubTable format: $substFormat');
+  // A rule of formats 1 and 2: the input after the first glyph (glyph ids or
+  // classes), then the lookups to apply.
+  ChainRule parseRule(int ruleOffset) {
+    final glyphCount = data.getUint16(ruleOffset);
+    final substCount = data.getUint16(ruleOffset + 2);
+    var pointer = ruleOffset + 4;
+    final input = <int>[];
+    for (var i = 1; i < glyphCount; i++) {
+      input.add(data.getUint16(pointer));
+      pointer += 2;
     }
+    final records = <LookupRecord>[];
+    for (var i = 0; i < substCount; i++) {
+      records.add(LookupRecord.parse(data, pointer));
+      pointer += 4;
+    }
+    return ChainRule(
+      0,
+      const [],
+      input.length,
+      input,
+      0,
+      const [],
+      substCount,
+      records,
+      pointer - ruleOffset,
+    );
   }
+
+  // A null set offset means no rule starts with that glyph or class.
+  List<ChainRuleSets> parseSets(int countOffset) {
+    final count = data.getUint16(countOffset);
+    final sets = <ChainRuleSets>[];
+    for (var i = 0; i < count; i++) {
+      final setOffset = data.getUint16(countOffset + 2 + i * 2);
+      if (setOffset == 0) {
+        sets.add(ChainRuleSets(0, const [], 0));
+        continue;
+      }
+      final base = offset + setOffset;
+      final ruleCount = data.getUint16(base);
+      sets.add(
+        ChainRuleSets(ruleCount, [
+          for (var j = 0; j < ruleCount; j++)
+            parseRule(base + data.getUint16(base + 2 + j * 2)),
+        ], 0),
+      );
+    }
+    return sets;
+  }
+
+  if (substFormat == 1) {
+    final coverageOffset = offset + data.getUint16(offset + 2);
+    return ChainingContext(
+      1,
+      coverageOffset,
+      Coverage.parse(data, coverageOffset),
+      null,
+      parseSets(offset + 4),
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      0,
+    );
+  } else if (substFormat == 2) {
+    final coverageOffset = offset + data.getUint16(offset + 2);
+    final classDef = ClassDef.parse(data, offset + data.getUint16(offset + 4));
+    return ChainingContext(
+      2,
+      coverageOffset,
+      Coverage.parse(data, coverageOffset),
+      null,
+      null,
+      // No backtrack or lookahead: these are never read for an empty
+      // sequence, but must not be null.
+      classDef,
+      classDef,
+      classDef,
+      parseSets(offset + 6),
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      0,
+    );
+  } else if (substFormat == 3) {
+    final glyphCount = data.getUint16(offset + 2);
+    final substCount = data.getUint16(offset + 4);
+    final inputCoverage = [
+      for (var i = 0; i < glyphCount; i++)
+        Coverage.parse(data, offset + data.getUint16(offset + 6 + i * 2)),
+    ];
+    final recordsOffset = offset + 6 + glyphCount * 2;
+    final records = [
+      for (var i = 0; i < substCount; i++)
+        LookupRecord.parse(data, recordsOffset + i * 4),
+    ];
+    return ChainingContext(
+      3,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      0,
+      const [],
+      glyphCount,
+      inputCoverage,
+      0,
+      const [],
+      substCount,
+      records,
+      0,
+    );
+  }
+  throw UnsupportedError(
+    'Unsupported ContextualSubstitutionSubTable format: $substFormat',
+  );
 }
 
 class ChainingContext {
@@ -775,7 +903,8 @@ class ChainingContext {
       }
     } else {
       throw UnsupportedError(
-          'Unsupported ChainedContextualSubstitutionSubTable format: $substFormat');
+        'Unsupported ChainedContextualSubstitutionSubTable format: $substFormat',
+      );
     }
     return ChainingContext(
       substFormat,
@@ -815,8 +944,7 @@ class ChainRuleSets {
       final chainRuleBase = offset + pointer;
       pointer += chainRuleCount * 2;
       for (var i = 0; i < chainRuleCount; i++) {
-        final chainRuleOffset =
-            offset + data.getUint16(chainRuleBase + 2 * i);
+        final chainRuleOffset = offset + data.getUint16(chainRuleBase + 2 * i);
         final rule = ChainRule.parse(data, chainRuleOffset);
         chainRules.add(rule);
       }
@@ -1020,7 +1148,10 @@ class ClassRangeRecord {
 
 class ExtensionSubstitutionSubTable {
   ExtensionSubstitutionSubTable(
-      this.substFormat, this.extensionLookupType, this.extensionOffset);
+    this.substFormat,
+    this.extensionLookupType,
+    this.extensionOffset,
+  );
   final int substFormat;
   final int extensionLookupType;
   final int extensionOffset;
@@ -1030,20 +1161,24 @@ class ExtensionSubstitutionSubTable {
     final extensionLookupType = data.getUint16(offset + 2);
     final extensionOffset = data.getUint32(offset + 4);
     return ExtensionSubstitutionSubTable(
-        substFormat, extensionLookupType, extensionOffset);
+      substFormat,
+      extensionLookupType,
+      extensionOffset,
+    );
   }
 }
 
 class ReverseChainedContextualSingleSubstitutionSubTable {
   ReverseChainedContextualSingleSubstitutionSubTable(
-      this.substFormat,
-      this.coverageOffset,
-      this.backtrackGlyphCount,
-      this.backtrackCoverageOffsets,
-      this.lookaheadGlyphCount,
-      this.lookaheadCoverageOffsets,
-      this.substituteGlyphCount,
-      this.substituteGlyphIDs);
+    this.substFormat,
+    this.coverageOffset,
+    this.backtrackGlyphCount,
+    this.backtrackCoverageOffsets,
+    this.lookaheadGlyphCount,
+    this.lookaheadCoverageOffsets,
+    this.substituteGlyphCount,
+    this.substituteGlyphIDs,
+  );
   final int substFormat;
   final int coverageOffset;
   final int backtrackGlyphCount;
@@ -1054,7 +1189,9 @@ class ReverseChainedContextualSingleSubstitutionSubTable {
   final List<int> substituteGlyphIDs;
 
   static ReverseChainedContextualSingleSubstitutionSubTable parse(
-      ByteData data, int offset) {
+    ByteData data,
+    int offset,
+  ) {
     final substFormat = data.getUint16(offset);
     final coverageOffset = data.getUint16(offset + 2);
     final backtrackGlyphCount = data.getUint16(offset + 4);
@@ -1063,34 +1200,42 @@ class ReverseChainedContextualSingleSubstitutionSubTable {
       backtrackCoverageOffsets.add(data.getUint16(offset + 6 + (i * 2)));
     }
 
-    final lookaheadGlyphCount =
-        data.getUint16(offset + 6 + (backtrackGlyphCount * 2));
+    final lookaheadGlyphCount = data.getUint16(
+      offset + 6 + (backtrackGlyphCount * 2),
+    );
     final lookaheadCoverageOffsets = <int>[];
     for (var i = 0; i < lookaheadGlyphCount; i++) {
       lookaheadCoverageOffsets.add(
-          data.getUint16(offset + 8 + (backtrackGlyphCount * 2) + (i * 2)));
+        data.getUint16(offset + 8 + (backtrackGlyphCount * 2) + (i * 2)),
+      );
     }
 
     final substituteGlyphCount = data.getUint16(
-        offset + 8 + (backtrackGlyphCount * 2) + (lookaheadGlyphCount * 2));
+      offset + 8 + (backtrackGlyphCount * 2) + (lookaheadGlyphCount * 2),
+    );
     final substituteGlyphIDs = <int>[];
     for (var i = 0; i < substituteGlyphCount; i++) {
-      substituteGlyphIDs.add(data.getUint16(offset +
-          10 +
-          (backtrackGlyphCount * 2) +
-          (lookaheadGlyphCount * 2) +
-          (i * 2)));
+      substituteGlyphIDs.add(
+        data.getUint16(
+          offset +
+              10 +
+              (backtrackGlyphCount * 2) +
+              (lookaheadGlyphCount * 2) +
+              (i * 2),
+        ),
+      );
     }
 
     return ReverseChainedContextualSingleSubstitutionSubTable(
-        substFormat,
-        coverageOffset,
-        backtrackGlyphCount,
-        backtrackCoverageOffsets,
-        lookaheadGlyphCount,
-        lookaheadCoverageOffsets,
-        substituteGlyphCount,
-        substituteGlyphIDs);
+      substFormat,
+      coverageOffset,
+      backtrackGlyphCount,
+      backtrackCoverageOffsets,
+      lookaheadGlyphCount,
+      lookaheadCoverageOffsets,
+      substituteGlyphCount,
+      substituteGlyphIDs,
+    );
   }
 }
 
@@ -1106,18 +1251,18 @@ class SubTable {
         case 1:
           substituteTable = SingleSubstitution.parse(data, offset);
           break;
-        // case 2:
-        //   substituteTable = MultipleSubstitutionSubTable.parse(data, offset);
-        //   break;
+        case 2:
+          substituteTable = MultipleSubstitutionSubTable.parse(data, offset);
+          break;
         // case 3:
         //   substituteTable = AlternateSubstitutionSubTable.parse(data, offset);
         //   break;
         case 4:
           substituteTable = LigatureSubstitution.parse(data, offset);
           break;
-        // case 5:
-        //   substituteTable = ContextualSubstitutionSubTable.parse(data, offset);
-        //   break;
+        case 5:
+          substituteTable = parseContextualSubstitution(data, offset);
+          break;
         case 6:
           substituteTable = ChainingContext.parse(data, offset);
           break;
@@ -1133,16 +1278,15 @@ class SubTable {
         // throw UnsupportedError("Unsupported lookupType: $lookupType");
       }
     } catch (e, stack) {
-      print('GSUB SubTable parse error: lookupType=$lookupType offset=$offset '
-          'dataLength=${data.lengthInBytes}: $e');
+      print(
+        'GSUB SubTable parse error: lookupType=$lookupType offset=$offset '
+        'dataLength=${data.lengthInBytes}: $e',
+      );
       print(stack);
     }
 
     // Add parsing logic based on subTableFormat
-    return SubTable(
-      substituteTable,
-      substituteTable?.pointer ?? 0,
-    );
+    return SubTable(substituteTable, substituteTable?.pointer ?? 0);
   }
 }
 

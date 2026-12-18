@@ -5,118 +5,82 @@ import 'ttf_parser.dart';
 
 /* Unicode-based Indic character categories */
 
-/// Left-positioned matras that visually appear before the base consonant
-/// but are stored after it in Unicode. These must be reordered.
+/// Left-positioned (pre-base) matras that visually appear before the base
+/// consonant but are stored after it in Unicode. These must be reordered.
+///
+/// The same set HarfBuzz reorders. The e-type signs of Telugu and Kannada are
+/// not here: they attach above or after the base. Neither is the Oriya i-sign.
 bool _isLeftMatra(int codepoint) {
-  // Devanagari
-  if (codepoint == 0x093F) {
-    return true; // ि
-  }
-  // Bengali
-  if (codepoint == 0x09BF || codepoint == 0x09C7 || codepoint == 0x09C8) {
-    return true; // ি ে ৈ
-  }
-  // Gurmukhi
-  if (codepoint == 0x0A3F) {
-    return true; // ਿ
-  }
-  // Gujarati
-  if (codepoint == 0x0ABF) {
-    return true; // િ
-  }
-  // Oriya
-  if (codepoint == 0x0B3F || codepoint == 0x0B47 || codepoint == 0x0B48) {
-    return true; // ି େ ୈ
-  }
-  // Tamil
-  if (codepoint >= 0x0BC6 && codepoint <= 0x0BC8) {
-    return true; // ெ ே ை
-  }
-  // Telugu
-  if (codepoint >= 0x0C46 && codepoint <= 0x0C48) {
-    return true; // ె  ే  ై
-  }
-  // Kannada
-  if (codepoint >= 0x0CC6 && codepoint <= 0x0CC8) {
-    return true; // ೆ ೇ ೈ
-  }
-  // Malayalam
-  if (codepoint >= 0x0D46 && codepoint <= 0x0D48) {
-    return true; // െ േ ൈ
-  }
-  // Sinhala
-  if (codepoint == 0x0DD9 || codepoint == 0x0DDA || codepoint == 0x0DDC) {
-    return true; // ෙ ේ ො
-  }
-  return false;
+  return codepoint == 0x093F || // Devanagari ि
+      codepoint == 0x094E || // Devanagari prishthamatra
+      codepoint == 0x09BF || // Bengali ি
+      codepoint == 0x09C7 || // Bengali ে
+      codepoint == 0x09C8 || // Bengali ৈ
+      codepoint == 0x0A3F || // Gurmukhi ਿ
+      codepoint == 0x0ABF || // Gujarati િ
+      codepoint == 0x0B47 || // Oriya େ
+      (codepoint >= 0x0BC6 && codepoint <= 0x0BC8) || // Tamil ெ ே ை
+      (codepoint >= 0x0D46 && codepoint <= 0x0D48) || // Malayalam െ േ ൈ
+      codepoint == 0x0DD9 || // Sinhala ෙ
+      codepoint == 0x0DDB; // Sinhala ෛ
 }
 
-/// Two-part vowels that decompose into left-matra + right component
-/// Returns [leftPart, rightPart] codepoints, or null if not a compound vowel.
+/// Two-part vowels, split into their canonical (NFD) parts so the left part
+/// can be reordered and each part gets its own glyph.
+///
+/// Returns null when [codepoint] does not split.
 List<int>? _decomposeCompoundVowel(int codepoint) {
-  // Devanagari
-  if (codepoint == 0x094B) {
-    return [0x093F, 0x0947]; // ो -> ि + े (not standard)
+  switch (codepoint) {
+    // Bengali
+    case 0x09CB:
+      return const [0x09C7, 0x09BE]; // ো -> ে + া
+    case 0x09CC:
+      return const [0x09C7, 0x09D7]; // ৌ -> ে + ৗ
+    // Oriya
+    case 0x0B48:
+      return const [0x0B47, 0x0B56]; // ୈ -> େ + ୖ
+    case 0x0B4B:
+      return const [0x0B47, 0x0B3E]; // ୋ -> େ + ା
+    case 0x0B4C:
+      return const [0x0B47, 0x0B57]; // ୌ -> େ + ୗ
+    // Tamil
+    case 0x0BCA:
+      return const [0x0BC6, 0x0BBE]; // ொ -> ெ + ா
+    case 0x0BCB:
+      return const [0x0BC7, 0x0BBE]; // ோ -> ே + ா
+    case 0x0BCC:
+      return const [0x0BC6, 0x0BD7]; // ௌ -> ெ + ௗ
+    // Telugu: the parts stay above and after the consonant.
+    case 0x0C48:
+      return const [0x0C46, 0x0C56]; // ై -> ె + ౖ
+    // Kannada: the parts stay after the consonant.
+    case 0x0CC0:
+      return const [0x0CBF, 0x0CD5]; // ೀ -> ಿ + ೕ
+    case 0x0CC7:
+      return const [0x0CC6, 0x0CD5]; // ೇ -> ೆ + ೕ
+    case 0x0CC8:
+      return const [0x0CC6, 0x0CD6]; // ೈ -> ೆ + ೖ
+    case 0x0CCA:
+      return const [0x0CC6, 0x0CC2]; // ೊ -> ೆ + ೂ
+    case 0x0CCB:
+      return const [0x0CC6, 0x0CC2, 0x0CD5]; // ೋ -> ೆ + ೂ + ೕ
+    // Malayalam
+    case 0x0D4A:
+      return const [0x0D46, 0x0D3E]; // ൊ -> െ + ാ
+    case 0x0D4B:
+      return const [0x0D47, 0x0D3E]; // ോ -> േ + ാ
+    case 0x0D4C:
+      return const [0x0D46, 0x0D57]; // ൌ -> െ + ൗ
+    // Sinhala
+    case 0x0DDA:
+      return const [0x0DD9, 0x0DCA]; // ේ -> ෙ + ්
+    case 0x0DDC:
+      return const [0x0DD9, 0x0DCF]; // ො -> ෙ + ා
+    case 0x0DDD:
+      return const [0x0DD9, 0x0DCF, 0x0DCA]; // ෝ -> ෙ + ා + ්
+    case 0x0DDE:
+      return const [0x0DD9, 0x0DDF]; // ෞ -> ෙ + ෟ
   }
-  // Actually Devanagari ो doesn't decompose in shaping
-
-  // Bengali
-  if (codepoint == 0x09CB) {
-    return [0x09C7, 0x09BE]; // ো -> ে + া
-  }
-  if (codepoint == 0x09CC) {
-    return [0x09C7, 0x09D7]; // ৌ -> ে + ৗ
-  }
-
-  // Oriya
-  if (codepoint == 0x0B4B) {
-    return [0x0B47, 0x0B3E]; // ୋ -> େ + ା
-  }
-  if (codepoint == 0x0B4C) {
-    return [0x0B47, 0x0B57]; // ୌ -> େ + ୗ
-  }
-
-  // Tamil
-  if (codepoint == 0x0BCA) {
-    return [0x0BC6, 0x0BBE]; // ொ -> ெ + ா
-  }
-  if (codepoint == 0x0BCB) {
-    return [0x0BC7, 0x0BBE]; // ோ -> ே + ா
-  }
-  if (codepoint == 0x0BCC) {
-    return [0x0BC6, 0x0BD7]; // ௌ -> ெ + ௗ
-  }
-
-  // Malayalam
-  if (codepoint == 0x0D4A) {
-    return [0x0D46, 0x0D3E]; // ൊ -> െ + ാ
-  }
-  if (codepoint == 0x0D4B) {
-    return [0x0D47, 0x0D3E]; // ോ -> േ + ാ
-  }
-  if (codepoint == 0x0D4C) {
-    return [0x0D46, 0x0D57]; // ൌ -> െ + ൗ
-  }
-
-  // Sinhala
-  if (codepoint == 0x0DDC) {
-    return [0x0DD9, 0x0DCF]; // ො -> ෙ + ා
-  }
-  if (codepoint == 0x0DDD) {
-    return [0x0DD9, 0x0DDF]; // ෝ -> ෙ + ෟ (not standard)
-  }
-  if (codepoint == 0x0DDE) {
-    return [0x0DD9, 0x0DDE]; // skip
-  }
-
-  // Kannada
-  if (codepoint == 0x0CCA) {
-    return [0x0CC6, 0x0CC2]; // ೊ -> ೆ + ೂ
-  }
-  if (codepoint == 0x0CCB) {
-    return [0x0CC6, 0x0CC2]; // ೋ -> ೆ + ೂ (+ 0x0CD5)
-  }
-
   return null;
 }
 
@@ -140,6 +104,8 @@ bool _isConsonant(int codepoint) {
       (codepoint >= 0x0958 && codepoint <= 0x0961) || // Devanagari extended
       (codepoint >= 0x0995 && codepoint <= 0x09B9) || // Bengali
       (codepoint >= 0x09DC && codepoint <= 0x09DF) || // Bengali extended
+      codepoint == 0x09F0 ||
+      codepoint == 0x09F1 || // Assamese RA, WA
       (codepoint >= 0x0A15 && codepoint <= 0x0A39) || // Gurmukhi
       (codepoint >= 0x0A59 && codepoint <= 0x0A5E) || // Gurmukhi extended
       (codepoint >= 0x0A95 && codepoint <= 0x0AB9) || // Gujarati
@@ -155,87 +121,336 @@ bool _isConsonant(int codepoint) {
       (codepoint >= 0x0D9A && codepoint <= 0x0DC6); // Sinhala
 }
 
-/// Check if codepoint is RA in a script that uses reph
+/// Check if codepoint is RA in a script whose fonts form a reph from a
+/// leading RA + virama. Gurmukhi and Malayalam do not, and Telugu and Sinhala
+/// only on request with a joiner.
 bool _isRa(int codepoint) {
   return codepoint == 0x0930 || // Devanagari
       codepoint == 0x09B0 || // Bengali
-      codepoint == 0x0A30 || // Gurmukhi
+      codepoint == 0x09F0 || // Assamese
       codepoint == 0x0AB0 || // Gujarati
       codepoint == 0x0B30 || // Oriya
-      codepoint == 0x0CB0 || // Kannada
-      codepoint == 0x0D30; // Malayalam
+      codepoint == 0x0CB0; // Kannada
 }
 
-/// Decompose compound vowels, reorder reph, and reorder left-positioned matras.
-/// This operates on codepoints, before glyph ID mapping.
-List<int> _reorderCodepoints(List<int> codepoints) {
-  // Step 1: Decompose compound vowels
-  final decomposed = <int>[];
+bool _isJoiner(int codepoint) => codepoint == 0x200C || codepoint == 0x200D;
+
+bool _isNukta(int codepoint) =>
+    codepoint == 0x093C ||
+    codepoint == 0x09BC ||
+    codepoint == 0x0A3C ||
+    codepoint == 0x0ABC ||
+    codepoint == 0x0B3C ||
+    codepoint == 0x0C3C ||
+    codepoint == 0x0CBC;
+
+/// A vowel sign, virama or length mark: a sign that belongs to the
+/// consonant cluster before it.
+bool _isDependentSign(int codepoint) {
+  if (codepoint >= 0x0D80 && codepoint <= 0x0DFF) {
+    return codepoint == 0x0DCA ||
+        (codepoint >= 0x0DCF && codepoint <= 0x0DDF) ||
+        codepoint == 0x0DF2 ||
+        codepoint == 0x0DF3;
+  }
+  if (codepoint < 0x0900 || codepoint > 0x0D7F) {
+    return false;
+  }
+  final offset = codepoint & 0x7F;
+  return (offset >= 0x3E && offset <= 0x4F) ||
+      (offset >= 0x55 && offset <= 0x57) ||
+      offset == 0x62 ||
+      offset == 0x63;
+}
+
+/// A syllable modifier (candrabindu, anusvara, visarga, Gurmukhi tippi, bindi
+/// and addak): it ends the syllable, after the reph.
+bool _isModifier(int codepoint) {
+  if (codepoint >= 0x0D80 && codepoint <= 0x0DFF) {
+    return codepoint == 0x0D82 || codepoint == 0x0D83;
+  }
+  if (codepoint < 0x0900 || codepoint > 0x0D7F) {
+    return false;
+  }
+  final offset = codepoint & 0x7F;
+  return (offset >= 0x00 && offset <= 0x03) ||
+      codepoint == 0x0A70 ||
+      codepoint == 0x0A71 ||
+      (codepoint >= 0x0951 && codepoint <= 0x0954);
+}
+
+/// Telugu and Kannada vowel signs that HarfBuzz places right after the base
+/// consonant, before the below-base forms of the consonants that follow it.
+bool _isBeforeSubMatra(int codepoint) {
+  // Telugu: all but the vocalic R signs.
+  if ((codepoint >= 0x0C3E && codepoint <= 0x0C42) ||
+      (codepoint >= 0x0C46 && codepoint <= 0x0C4C) ||
+      codepoint == 0x0C55 ||
+      codepoint == 0x0C56) {
+    return true;
+  }
+  // Kannada: the right signs before vocalic R, and the top signs.
+  return (codepoint >= 0x0CBE && codepoint <= 0x0CC2) ||
+      codepoint == 0x0CC6 ||
+      codepoint == 0x0CCC;
+}
+
+/// Bengali vowel signs on the right of the base, which the reph precedes.
+bool _isBengaliRightMatra(int codepoint) =>
+    codepoint == 0x09BE || codepoint == 0x09C0 || codepoint == 0x09D7;
+
+/// Decompose two-part vowels and put each consonant syllable in the order its
+/// glyphs are drawn: pre-base matras first, then the consonants, the other
+/// signs and the reph where each script places it, and the modifiers.
+///
+/// This operates on codepoints, before glyph ID mapping. [formsReph] says
+/// whether the font forms a reph at all.
+/// The reordered codepoints of a word, with where the reph pairs (RA +
+/// virama) and the Malayalam pre-base RA pairs (virama + RA) start in it.
+class _Reordered {
+  final codepoints = <int>[];
+  final rephs = <int>[];
+  final preBaseRas = <int>[];
+
+  /// For each pre-base glyph, in order: how many consonants joined by a
+  /// virama precede the base, the most the final reordering may move it past.
+  final preBaseJoins = <int>[];
+}
+
+_Reordered _reorderCodepoints(List<int> codepoints, {bool formsReph = true}) {
+  final input = <int>[];
   for (final cp in codepoints) {
-    final parts = _decomposeCompoundVowel(cp);
-    if (parts != null) {
-      decomposed.addAll(parts);
-    } else {
-      decomposed.add(cp);
-    }
+    input.addAll(_decomposeCompoundVowel(cp) ?? [cp]);
   }
 
-  // Step 2: Reorder reph (Ra+virama at cluster start → after base consonant).
-  // In Indic scripts, Ra+virama at the start of a consonant cluster forms
-  // reph (a mark above the base consonant). The Ra+virama needs to move
-  // to after the base consonant so the reph glyph ends up in the correct
-  // position in the glyph stream.
-  final reph = List<int>.from(decomposed);
-  for (var i = 0; i < reph.length - 2; i++) {
-    if (_isRa(reph[i]) &&
-        i + 1 < reph.length &&
-        _isVirama(reph[i + 1]) &&
-        i + 2 < reph.length &&
-        _isConsonant(reph[i + 2])) {
-      // Check Ra is at cluster start (not preceded by virama)
-      if (i == 0 || !_isVirama(reph[i - 1])) {
-        // Find the base consonant (last consonant in the cluster)
-        var base = i + 2;
-        while (base + 2 < reph.length &&
-            _isVirama(reph[base + 1]) &&
-            _isConsonant(reph[base + 2])) {
-          base += 2;
-        }
-        // Move Ra+virama from [i, i+1] to after base
-        final ra = reph.removeAt(i);
-        final virama = reph.removeAt(i);
-        // base shifted left by 2 due to removal
-        reph.insert(base - 1, ra);
-        reph.insert(base, virama);
-        // Skip past the reordered cluster
-        i = base;
+  final result = _Reordered();
+  final out = result.codepoints;
+  var i = 0;
+  while (i < input.length) {
+    if (!_isConsonant(input[i])) {
+      out.add(input[i++]);
+      continue;
+    }
+
+    // The consonants of the syllable, joined by viramas, each with a nukta.
+    final start = i;
+    var j = i + 1;
+    if (j < input.length && _isNukta(input[j])) {
+      j++;
+    }
+    while (j < input.length && _isVirama(input[j])) {
+      var k = j + 1;
+      if (k < input.length && _isJoiner(input[k])) {
+        k++;
+      }
+      if (k >= input.length || !_isConsonant(input[k])) {
+        break;
+      }
+      j = k + 1;
+      if (j < input.length && _isNukta(input[j])) {
+        j++;
       }
     }
-  }
-
-  // Step 3: Reorder left-matras before their base consonant cluster.
-  // A left-matra should move before the consonant cluster it follows.
-  // A consonant cluster is: C (virama C)* where C is a consonant.
-  final result = List<int>.from(reph);
-  for (var i = 1; i < result.length; i++) {
-    if (_isLeftMatra(result[i])) {
-      // Find the start of the consonant cluster
-      var clusterStart = i - 1;
-      // Skip back over virama+consonant pairs
-      while (clusterStart >= 2 &&
-          _isVirama(result[clusterStart]) &&
-          _isConsonant(result[clusterStart - 1])) {
-        clusterStart -= 2;
-      }
-      // Only reorder if clusterStart points to a consonant
-      if (clusterStart < i && _isConsonant(result[clusterStart])) {
-        final matra = result.removeAt(i);
-        result.insert(clusterStart, matra);
-      }
+    final clusterEnd = j;
+    while (j < input.length &&
+        (_isDependentSign(input[j]) || _isJoiner(input[j]))) {
+      j++;
     }
-  }
+    final signsEnd = j;
+    while (j < input.length && _isModifier(input[j])) {
+      j++;
+    }
 
+    _reorderSyllable(
+      input.sublist(start, clusterEnd),
+      input.sublist(clusterEnd, signsEnd),
+      input.sublist(signsEnd, j),
+      result,
+      formsReph: formsReph,
+    );
+    i = j;
+  }
   return result;
+}
+
+void _reorderSyllable(
+  List<int> cluster,
+  List<int> signs,
+  List<int> modifiers,
+  _Reordered result, {
+  required bool formsReph,
+}) {
+  final out = result.codepoints;
+
+  // A leading RA + virama before another consonant becomes the reph.
+  final hasReph =
+      formsReph &&
+      cluster.length >= 3 &&
+      _isRa(cluster[0]) &&
+      _isVirama(cluster[1]) &&
+      _isConsonant(cluster[2]);
+  final reph = hasReph ? cluster.sublist(0, 2) : const <int>[];
+  var body = hasReph ? cluster.sublist(2) : cluster;
+
+  final left = signs.where(_isLeftMatra).toList();
+  var rest = signs.where((cp) => !_isLeftMatra(cp)).toList();
+
+  final first = body[0];
+  var baseEnd = body.length > 1 && _isNukta(body[1]) ? 2 : 1;
+  var preBaseRa = false;
+
+  if ((first >= 0x0C00 && first <= 0x0CFF) && body.length > baseEnd) {
+    // Telugu and Kannada: the consonants after the first take below- or
+    // post-base forms, so the first is the base. The Kannada conjuncts KSSA
+    // and JNYA are a base of their own.
+    if (first >= 0x0C80 &&
+        body.length >= 3 &&
+        ((first == 0x0C95 && body[2] == 0x0CB7) ||
+            (first == 0x0C9C && body[2] == 0x0C9E))) {
+      baseEnd = 3;
+    }
+    final base = body.sublist(0, baseEnd);
+    final subjoined = body.sublist(baseEnd);
+    final finalVirama = <int>[];
+    // A Kannada virama ending the syllable belongs to the base.
+    if (first >= 0x0C80 &&
+        subjoined.isNotEmpty &&
+        rest.isNotEmpty &&
+        _isVirama(rest.first)) {
+      finalVirama.add(rest.removeAt(0));
+    }
+    final beforeSub = rest.where(_isBeforeSubMatra).toList();
+    rest = rest.where((cp) => !_isBeforeSubMatra(cp)).toList();
+    body = [...base, ...finalVirama, ...beforeSub, ...subjoined];
+  } else if (first >= 0x0D00 && first <= 0x0D7F) {
+    // Malayalam: a virama + RA after the first consonant takes its pre-base
+    // form. It starts in front of the consonants; the final reordering moves
+    // it after those the font leaves with a visible virama.
+    for (var k = 1; k + 1 < body.length; k++) {
+      if (_isVirama(body[k]) && body[k + 1] == 0x0D30) {
+        body = [
+          body[k],
+          body[k + 1],
+          ...body.sublist(0, k),
+          ...body.sublist(k + 2),
+        ];
+        preBaseRa = true;
+        break;
+      }
+    }
+  }
+
+  var joins = 0;
+  for (var k = 0; k + 1 < body.length; k++) {
+    if (_isVirama(body[k]) &&
+        (_isConsonant(body[k + 1]) || _isJoiner(body[k + 1]))) {
+      joins++;
+    }
+  }
+  if (preBaseRa) {
+    joins--; // The pre-base RA pair leads the body.
+  }
+  for (var k = 0; k < left.length; k++) {
+    result.preBaseJoins.add(joins);
+  }
+  out.addAll(left);
+  if (preBaseRa) {
+    result.preBaseRas.add(out.length);
+    result.preBaseJoins.add(joins);
+  }
+
+  if (reph.isEmpty) {
+    out
+      ..addAll(body)
+      ..addAll(rest)
+      ..addAll(modifiers);
+    return;
+  }
+
+  if (cluster[0] == 0x0B30) {
+    // Oriya: the reph follows the main consonant.
+    out.addAll(body.sublist(0, baseEnd));
+    result.rephs.add(out.length);
+    out
+      ..addAll(reph)
+      ..addAll(body.sublist(baseEnd))
+      ..addAll(rest)
+      ..addAll(modifiers);
+    return;
+  }
+
+  out.addAll(body);
+  if (cluster[0] == 0x09B0 || cluster[0] == 0x09F0) {
+    // Bengali: the reph comes before the vowel signs right of the base.
+    final split = rest.indexWhere(_isBengaliRightMatra);
+    final at = split == -1 ? rest.length : split;
+    out.addAll(rest.sublist(0, at));
+    result.rephs.add(out.length);
+    out
+      ..addAll(reph)
+      ..addAll(rest.sublist(at));
+  } else {
+    // Devanagari, Gujarati and Kannada: after the vowel signs.
+    out.addAll(rest);
+    result.rephs.add(out.length);
+    out.addAll(reph);
+  }
+  out.addAll(modifiers);
+}
+
+/// The virama of each language, whose glyph the final reordering looks for.
+const _viramas = <String, int>{
+  'hindi': 0x094D,
+  'bengali': 0x09CD,
+  'gurmukhi': 0x0A4D,
+  'gujarati': 0x0ACD,
+  'oriya': 0x0B4D,
+  'tamil': 0x0BCD,
+  'telugu': 0x0C4D,
+  'kannada': 0x0CCD,
+  'malayalam': 0x0D4D,
+  'sinhala': 0x0DCA,
+};
+
+/// Move each pre-base glyph (matra or pre-base RA form) after the consonants
+/// that kept a visible virama through the basic features, as HarfBuzz's final
+/// reordering does: it goes right before the base, unless the font joined the
+/// consonants before it into a conjunct or half forms.
+List<int> _finalReorderPreBase(
+  List<int> glyphs,
+  Set<int> preBase,
+  int virama,
+  List<int> joins,
+) {
+  final out = List<int>.from(glyphs);
+  final positions = [
+    for (var m = 0; m < out.length; m++)
+      if (preBase.contains(out[m])) m,
+  ];
+  for (var n = positions.length - 1; n >= 0; n--) {
+    final m = positions[n];
+    var limit = n < joins.length ? joins[n] : 0;
+    var c = m + 1;
+    while (limit-- > 0 && c + 2 < out.length && out[c + 1] == virama) {
+      c += 2;
+    }
+    if (c > m + 1) {
+      out.insert(c - 1, out.removeAt(m));
+    }
+  }
+  return out;
+}
+
+/// The glyphs [feature] makes of [glyphs] alone.
+List<int> _applyFeature(
+  TtfParser font,
+  Map<String, FeatureRecord> features,
+  String feature,
+  List<int> glyphs,
+) {
+  final ot = OTProcessor(font, GlyphIterator(font, glyphs));
+  ot.applyLookups(ot.lookupsForFeatures([feature], features));
+  return ot.glyphIterator.glyphs.map((g) => g.id).toList();
 }
 
 /* Legacy glyph-level reorder functions (called during shaping stages) */
@@ -298,7 +513,7 @@ bool isIndicShaperSupported(String lang) {
 var variationFeatures = ['rvrn'];
 var directionalFeatures = {
   'ltr': ['ltra', 'ltrm'],
-  'rtl': ['rtla', 'rtlm']
+  'rtl': ['rtla', 'rtlm'],
 };
 var fractionalFeatures = ['frac', 'numr', 'dnom'];
 var commonFeatures = ['rlig', 'mark', 'mkmk'];
@@ -309,44 +524,98 @@ List<dynamic> setupStages() {
   stages.add([
     ...variationFeatures,
     ...directionalFeatures['ltr']!,
-    ...fractionalFeatures
+    ...fractionalFeatures,
   ]);
   stages.add(['locl', 'ccmp']);
   stages.add(initialReorder);
   stages.add(['nukt']);
   stages.add(['akhn']);
-  stages.add(['rphf']);
+  // 'rphf' is applied to the reph pairs alone, see indicShaper.
   stages.add(['rkrf']);
   stages.add(['pref']);
   stages.add(['blwf']);
   stages.add(['abvf']);
-  stages.add(['half']);
+  // Post-base forms before half forms: without per-glyph feature masks, this
+  // is what keeps the consonant before a post-base form (Bengali ya-phala) as
+  // the base instead of turning it into a half form.
   stages.add(['pstf']);
+  stages.add(['half']);
   stages.add(['vatu']);
   stages.add(['cjct']);
   stages.add(['cfar']);
   stages.add(finalReorder);
-  stages.add({
-    'pres',
-    'abvs',
-    'blws',
-    'psts',
-    'haln',
-    'dist',
-    'abvm',
-    'blwm',
-    'calt',
-    'clig',
-    ...commonFeatures,
-    ...horizontalFeatures
-  }.toList());
+  stages.add(
+    {
+      'pres',
+      'abvs',
+      'blws',
+      'psts',
+      'haln',
+      'dist',
+      'abvm',
+      'blwm',
+      'calt',
+      'clig',
+      ...commonFeatures,
+      ...horizontalFeatures,
+    }.toList(),
+  );
   return stages;
 }
 
-Map<String, FeatureRecord> getFeatureMap(TtfParser font) {
+/// OpenType script tags for each supported language, the Indic v2 tag first.
+const _scriptTags = <String, List<String>>{
+  'hindi': ['dev2', 'deva'],
+  'bengali': ['bng2', 'beng'],
+  'gurmukhi': ['gur2', 'guru'],
+  'gujarati': ['gjr2', 'gujr'],
+  'oriya': ['ory2', 'orya'],
+  'tamil': ['tml2', 'taml'],
+  'telugu': ['tel2', 'telu'],
+  'kannada': ['knd2', 'knda'],
+  'malayalam': ['mlm2', 'mlym'],
+  'sinhala': ['sinh'],
+};
+
+/// The GSUB features of [font] for the script of [lang], by tag.
+///
+/// A font that covers several scripts, or both the old and the v2 Indic
+/// specifications, has one feature record per script for the same tag, each
+/// with its own lookups. They are picked through the script's language system
+/// as a shaper does: its v2 tag, then its old tag, then `DFLT`. Without a match
+/// every record is used, the last one of a tag winning.
+Map<String, FeatureRecord> getFeatureMap(TtfParser font, [String lang = '']) {
+  final gsub = font.gsub!;
+  final records = gsub.featureList.featureRecords;
+
+  LangSysTable? langSys;
+  for (final tag in [...?_scriptTags[lang], 'DFLT']) {
+    for (final script in gsub.scriptList.scriptRecords) {
+      if (script.tag == tag) {
+        langSys = script.scriptTable.defaultLangSys;
+        break;
+      }
+    }
+    if (langSys != null) {
+      break;
+    }
+  }
+
   final features = <String, FeatureRecord>{};
-  for (var record in font.gsub!.featureList.featureRecords) {
-    features[record.featureTag] = record;
+  if (langSys == null) {
+    for (final record in records) {
+      features[record.featureTag] = record;
+    }
+    return features;
+  }
+
+  for (final index in [
+    if (langSys.reqFeatureIndex != 0xFFFF) langSys.reqFeatureIndex,
+    ...langSys.featureIndexes,
+  ]) {
+    if (index < records.length) {
+      features.putIfAbsent(records[index].featureTag, () => records[index]);
+    }
   }
   return features;
 }
@@ -405,8 +674,9 @@ String getLangForText(List<int> codepoints) {
 /// Per-font memos, held in an [Expando] so they are collected along with the
 /// font rather than pinning it in a global map for the life of the isolate.
 final _fontLangCache = Expando<String>('indicShaper.lang');
-final _featureMapCache =
-    Expando<Map<String, FeatureRecord>>('indicShaper.features');
+final _featureMapCache = Expando<Map<String, Map<String, FeatureRecord>>>(
+  'indicShaper.features',
+);
 final _shapeCache = Expando<Map<String, List<int>>>('indicShaper.shaped');
 
 /// The stage list is the same for every font and every run, so build it once
@@ -426,8 +696,11 @@ const _shapeCacheLimit = 4096;
 /// `stringMetrics` and once to write it in `putText`.
 ///
 /// The returned list is shared with the cache. Callers must not modify it.
-List<int> indicShaper(List<int> glyphIndexes, TtfParser font,
-    [List<int>? codepoints]) {
+List<int> indicShaper(
+  List<int> glyphIndexes,
+  TtfParser font, [
+  List<int>? codepoints,
+]) {
   // Pick the script from the text rather than from the font name. Latin runs
   // then skip the pipeline entirely instead of paying for twenty substitution
   // stages that cannot match, and Indic text is shaped correctly even in a
@@ -457,20 +730,81 @@ List<int> indicShaper(List<int> glyphIndexes, TtfParser font,
 
   // If codepoints are provided, do Unicode-level reordering first,
   // then re-map to glyph IDs
+  final byLang = _featureMapCache[font] ??=
+      <String, Map<String, FeatureRecord>>{};
+  final features = byLang[lang] ??= getFeatureMap(font, lang);
+
+  // A pre-base matra that starts the word takes its 'init' form, as HarfBuzz
+  // does. Words are shaped one at a time, so the word starts at glyph 0.
+  int? initGlyph;
+  // Glyphs the final reordering moves: pre-base matras and RA forms.
+  final preBase = <int>{};
+  var joins = const <int>[];
   if (codepoints != null) {
-    final reordered = _reorderCodepoints(codepoints);
-    glyphs = reordered.map((cp) => font.charToGlyphIndexMap[cp] ?? 0).toList();
+    final reordered = _reorderCodepoints(
+      codepoints,
+      formsReph: features.containsKey('rphf'),
+    );
+    final cps = reordered.codepoints;
+    joins = reordered.preBaseJoins;
+    glyphs = cps.map((cp) => font.charToGlyphIndexMap[cp] ?? 0).toList();
+    for (var i = 0; i < cps.length; i++) {
+      if (_isLeftMatra(cps[i])) {
+        preBase.add(glyphs[i]);
+      }
+    }
+    if (cps.isNotEmpty && _isLeftMatra(cps.first)) {
+      initGlyph = glyphs.first;
+    }
+
+    // The reph and the Malayalam pre-base RA form only where the reordering
+    // found them, not on every RA + virama of the word: a shaper masks these
+    // features to those glyphs.
+    final local = <int, String>{
+      for (final i in reordered.rephs) i: 'rphf',
+      for (final i in reordered.preBaseRas) i: 'pref',
+    };
+    for (final i in local.keys.toList()..sort((a, b) => b - a)) {
+      final formed = _applyFeature(
+        font,
+        features,
+        local[i]!,
+        glyphs.sublist(i, i + 2),
+      );
+      if (formed.length == 1) {
+        glyphs.replaceRange(i, i + 2, formed);
+        if (local[i] == 'pref') {
+          preBase.add(formed.first);
+        }
+      }
+    }
   }
 
-  final features = _featureMapCache[font] ??= getFeatureMap(font);
+  final viramaGlyph = font.charToGlyphIndexMap[_viramas[lang]];
   for (final stage in _stages) {
-    final glyphIterator = GlyphIterator(font, glyphs);
+    if (identical(stage, finalReorder)) {
+      if (preBase.isNotEmpty && viramaGlyph != null) {
+        glyphs = _finalReorderPreBase(glyphs, preBase, viramaGlyph, joins);
+      }
+      continue;
+    }
+    if (identical(stage, _stages.last) &&
+        initGlyph != null &&
+        glyphs.isNotEmpty &&
+        glyphs.first == initGlyph) {
+      final initial = _applyFeature(font, features, 'init', [initGlyph]);
+      if (initial.length == 1) {
+        glyphs = [initial.first, ...glyphs.skip(1)];
+      }
+    }
     if (stage is Function(List<int>, String)) {
       glyphs = stage(glyphs, lang);
     } else if (stage is List<String>) {
-      final ot = OTProcessor(font, glyphIterator);
-      final lookups = ot.lookupsForFeatures(stage, features);
-      ot.applyLookups(lookups);
+      if (lang == 'malayalam' && stage.contains('pref')) {
+        continue; // Applied to the pre-base RA pairs above.
+      }
+      final ot = OTProcessor(font, GlyphIterator(font, glyphs));
+      ot.applyLookups(ot.lookupsForFeatures(stage, features));
       glyphs = ot.glyphIterator.glyphs.map((g) => g.id).toList();
     }
   }
