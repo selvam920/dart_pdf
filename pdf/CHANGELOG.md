@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.14.0
+
+- Fix RGB to CMYK conversion returning wrong (and sometimes out-of-range) components when the blue channel is the largest and red is greater than green [amalsaidov]
+- Fix `TtfWriter.withChars` dropping a glyph shared by several code points [Rupali59]
+- Fix Arabic isolated-form aliases: U+064A (Yeh) now maps to its own isolated form and U+0649 (Alef maksura) is supported [phantome001]
+- Apply the alpha channel of `PdfColor` as fill and stroke opacity in decorations and box borders [phantome001]
+- Lay out table columns right-to-left in RTL tables, following `Directionality` or an explicit `tableDirection` [phantome001]
+- Mirror right-to-left words by their advance width instead of their ink width [zue666]
+- Key the `ImageProvider` resampling cache by width, height and document [palmoni5]
+- Write valid sfnt `searchRange`, `entrySelector` and `rangeShift` values [palmoni5]
+- Append only the written bytes in `PdfStream.putStream` [palmoni5]
+- Write spec-compliant `ToUnicode` CMaps: UTF-16BE destinations (surrogate pairs above U+FFFF) and at most 100 entries per `bfchar` block [palmoni5]
+- Return an empty glyph for zero-length TrueType glyphs [palmoni5]
+- Compute the xref stream offset width with integer arithmetic [palmoni5]
+- Emit `DeviceGray` operators for `PdfColorGrey` [Tomás Palaoro]
+- Fix full-circle pie slices being invisible when the accumulated angles round just below 2π (#1963) [Suliman Abdulrazzaq]
+- Improve text layout performance with a single-word fast path [Michael Ryan]
+- Iterate `Flex` children by index instead of allocating a sublist [Michael Ryan]
+- Make `BoxConstraints.enforce` allocation-free and inline its clamp [Michael Ryan]
+- Cache the page index in `Context`, preprocess font fallback in linear time, avoid the full-size staging copy for raw RGB images, index Unicode-to-CID lookups and subset compound glyphs in linear time [palmoni5]
+- Speed up content-stream serialization: remove the per-number and per-buffer overhead while keeping the output byte-identical [Nevenit]
+- Fix `PdfaAttachedFiles` compliance with PDF/A-3B and ISO 32000-1: use the UTF-8 byte length for `/Params /Size`, write `/Params /ModDate` in UTC, add `/UF` to the `/EF` dictionary, and add optional `description` (`/Desc`) and `modDate` parameters [pldelattre]
+- Add `PdfGraphics.drawTextSpans` to draw spans with several fonts, sizes and rises in one text object, so text extractors keep the line together [palmoni5]
+
 ## 3.13.1
 
 - Add output-stream serialization for memory-bounded PDF generation.

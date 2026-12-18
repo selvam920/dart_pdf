@@ -25,6 +25,7 @@ import 'callback.dart';
 import 'method_channel.dart';
 import 'output_type.dart';
 import 'printer.dart';
+import 'printer_paper.dart';
 import 'printing_info.dart';
 import 'raster.dart';
 
@@ -60,6 +61,9 @@ abstract class PrintingPlatform extends PlatformInterface {
   /// returns a future with a `bool` set to true if the document is printed
   /// and false if it is canceled.
   /// throws an exception in case of error
+  ///
+  /// [paper] selects one of the papers reported by [listPaperSizes] when
+  /// printing directly to [printer].
   Future<bool> layoutPdf(
     Printer? printer,
     LayoutCallback onLayout,
@@ -70,10 +74,43 @@ abstract class PrintingPlatform extends PlatformInterface {
     OutputType outputType,
     bool forceCustomPrintPaper,
     bool windowsModernDialog,
+    PrinterPaper? paper,
+  );
+
+  /// Prints in the originating window. Platforms without window support keep
+  /// their existing behavior; implementations of layoutPdf remain compatible.
+  Future<bool> layoutPdfForWindow(
+    Printer? printer,
+    LayoutCallback onLayout,
+    String name,
+    PdfPageFormat format,
+    bool dynamicLayout,
+    bool usePrinterSettings,
+    OutputType outputType,
+    bool forceCustomPrintPaper,
+    bool windowsModernDialog,
+    PrinterPaper? paper, {
+    int? windowHandle,
+    int? viewId,
+  }) => layoutPdf(
+    printer,
+    onLayout,
+    name,
+    format,
+    dynamicLayout,
+    usePrinterSettings,
+    outputType,
+    forceCustomPrintPaper,
+    windowsModernDialog,
+    paper,
   );
 
   /// Enumerate the available printers on the system.
   Future<List<Printer>> listPrinters();
+
+  /// Enumerate the paper sizes supported by [printer].
+  Future<List<PrinterPaper>> listPaperSizes(Printer printer) =>
+      throw UnimplementedError('listPaperSizes is not supported');
 
   /// Opens the native printer picker interface, and returns the URL of the selected printer.
   Future<Printer?> pickPrinter(Rect bounds);
@@ -99,6 +136,17 @@ abstract class PrintingPlatform extends PlatformInterface {
     String? body,
     List<String>? emails,
   );
+
+  /// Shares from the explicit originating Flutter view when supported.
+  Future<bool> sharePdfForWindow(
+    Uint8List bytes,
+    String filename,
+    Rect bounds,
+    String? subject,
+    String? body,
+    List<String>? emails, {
+    required int viewId,
+  }) => sharePdf(bytes, filename, bounds, subject, body, emails);
 
   /// Convert an html document to a pdf data
   Future<Uint8List> convertHtml(

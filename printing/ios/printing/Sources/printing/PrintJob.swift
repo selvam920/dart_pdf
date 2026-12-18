@@ -15,6 +15,8 @@
  */
 
 import Flutter
+import ImageIO
+import MobileCoreServices
 import WebKit
 
 /// A variable that holds the selected printers to prevent recreate it if selected again
@@ -25,6 +27,67 @@ var selectedPrinters = [String: UIPrinter]()
 var pickedPrinter: UIPrinter?
 
 public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate {
+    struct LayoutParams: Equatable {
+        let width: CGFloat
+        let height: CGFloat
+        let marginLeft: CGFloat
+        let marginTop: CGFloat
+        let marginRight: CGFloat
+        let marginBottom: CGFloat
+    }
+
+    /// One dynamic-layout document request issued by numberOfPages. Several
+    /// numberOfPages calls with the same layout share a request, so it is
+    /// awaited through a group that releases every waiter, including ones
+    /// that start waiting after it completed.
+    public final class LayoutRequest {
+        let id: Int
+        let params: LayoutParams
+        private let group = DispatchGroup()
+        private let lock = NSLock()
+        private var _completed = false
+        private var _succeeded = false
+
+        init(id: Int, params: LayoutParams) {
+            self.id = id
+            self.params = params
+            group.enter()
+        }
+
+        var completed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _completed
+        }
+
+        var succeeded: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _succeeded
+        }
+
+        func complete(succeeded: Bool) {
+            lock.lock()
+            if _completed {
+                lock.unlock()
+                return
+            }
+            _completed = true
+            _succeeded = succeeded
+            lock.unlock()
+            group.leave()
+        }
+
+        func wait() {
+            group.wait()
+        }
+    }
+
+    /// The Flutter engine services its message loop in this run loop mode in
+    /// addition to the common modes. UIKit delivers no events in it, which is
+    /// what FlutterKeyboardManager relies on to wait for the framework.
+    static let flutterRunLoopMode = CFRunLoopMode("fmlMessageLoop" as CFString)
+
     private var printing: PrintingPlugin
     public var index: Int
     private let pdfDocumentLock = NSLock()
@@ -53,7 +116,15 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
     private var jobName: String?
     private var printerName: String?
     private var orientation: UIPrintInfo.Orientation?
-    private let semaphore = DispatchSemaphore(value: 0)
+    private let layoutLock = NSLock()
+    private var layoutSequence = 0
+    private var latestLayoutRequest: LayoutRequest?
+    /// Requests sent to Flutter and not answered yet, by id.
+    private var pendingLayoutRequests = [Int: LayoutRequest]()
+    /// Set once the engine is detached: no layout reply can arrive anymore.
+    private var layoutDetached = false
+    /// Nesting depth of wait(for:) on the main thread. Main thread only.
+    private var mainThreadWaitDepth = 0
     private var dynamic = false
     private var currentSize: CGSize?
     private var forceCustomPrintPaper = false
@@ -70,6 +141,12 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
         // release the document (and the page it owns) while we draw.
         let document = pdfDocument
         let page = document?.page(at: pageIndex + 1)
+        // A finished document (dynamicLayout: false) is fitted to the paper
+        // instead of drawn at its own size from the top-left corner.
+        if !dynamic, let ctx, let page {
+            drawFitted(page, in: ctx)
+            return
+        }
         ctx?.scaleBy(x: 1.0, y: -1.0)
         ctx?.translateBy(x: 0.0, y: -paperRect.size.height)
         if page != nil {
@@ -77,33 +154,178 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
         }
     }
 
-    func cancelJob(_ error: String?) {
-        pdfDocument = nil
+    /// Returns the request to wait on for this layout, and whether it is new
+    /// and must be sent to Flutter, or nil once the engine is detached. UIKit
+    /// asks for the page count again for changes that keep the same layout
+    /// (e.g. scaling); those reuse the latest request instead of regenerating
+    /// the same document.
+    private func layoutRequest(for params: LayoutParams) -> (request: LayoutRequest, isNew: Bool)? {
+        layoutLock.lock()
+        defer { layoutLock.unlock() }
+        if layoutDetached {
+            return nil
+        }
+        if let latest = latestLayoutRequest, latest.params == params, !latest.completed || latest.succeeded {
+            return (latest, false)
+        }
+        layoutSequence += 1
+        let request = LayoutRequest(id: layoutSequence, params: params)
+        latestLayoutRequest = request
+        pendingLayoutRequests[request.id] = request
+        return (request, true)
+    }
+
+    private func wait(for request: LayoutRequest) {
+        guard Thread.isMainThread else {
+            request.wait()
+            return
+        }
+
+        // After a paper or scaling change UIKit asks on the main thread, from
+        // inside its event handling. Dart and the reply both run on the main
+        // thread, so blocking would deadlock, and running the default mode would
+        // let UIKit dispatch the next touch re-entrantly: repeated taps then nest
+        // sendEvent: until UIKit aborts. Like FlutterKeyboardManager, run only
+        // Flutter's message loop until the reply stops it (see finish(_:succeeded:)).
+        // The main dispatch queue is not drained in that mode, so onLayout must
+        // not await a plugin that handles its method calls on the main queue.
+        mainThreadWaitDepth += 1
+        defer { mainThreadWaitDepth -= 1 }
+        while !request.completed {
+            // Stopped when any layout reply arrives; loop until it is ours.
+            let result = CFRunLoopRunInMode(PrintJob.flutterRunLoopMode, Date.distantFuture.timeIntervalSinceNow, false)
+            if result == .finished {
+                // Nothing is registered in Flutter's mode (Flutter no longer uses
+                // it), so this wait would never end.
+                break
+            }
+        }
+    }
+
+    /// Completes a request with its reply, which Flutter delivers on the main
+    /// thread. When the main thread is waiting in wait(for:), the reply runs
+    /// inside that run loop, so stopping the current run loop ends the wait.
+    private func finish(_ request: LayoutRequest?, succeeded: Bool) {
+        assert(Thread.isMainThread)
+        if let request {
+            layoutLock.lock()
+            pendingLayoutRequests[request.id] = nil
+            layoutLock.unlock()
+            request.complete(succeeded: succeeded)
+        }
+        if mainThreadWaitDepth > 0 {
+            CFRunLoopStop(CFRunLoopGetCurrent())
+        }
+    }
+
+    /// Releases the callers waiting for layout replies once the engine is
+    /// detached: those replies will never arrive, and no new request is sent.
+    func cancelPendingLayouts() {
+        layoutLock.lock()
+        layoutDetached = true
+        let requests = Array(pendingLayoutRequests.values)
+        layoutLock.unlock()
+        for request in requests {
+            finish(request, succeeded: false)
+        }
+    }
+
+    /// A slow reply for a paper size the user has already left must not
+    /// replace the document of the current one.
+    private func isLatest(_ request: LayoutRequest?) -> Bool {
+        guard let request else { return true }
+        layoutLock.lock()
+        defer { layoutLock.unlock() }
+        return request.id == layoutSequence
+    }
+
+    /// The page as it shows, its /Rotate applied.
+    static func shownSize(of page: CGPDFPage) -> CGSize {
+        let box = page.getBoxRect(.cropBox)
+        let quarterTurns = ((Int(page.rotationAngle) / 90) % 4 + 4) % 4
+        return quarterTurns % 2 == 0
+            ? box.size
+            : CGSize(width: box.height, height: box.width)
+    }
+
+    /// Draws [page] centred in the printable area. A page larger than the
+    /// area is shrunk to fit, a smaller one keeps its size, and a page whose
+    /// orientation differs from the paper's is turned a quarter
+    /// counter-clockwise, its top to the paper's left, as Preview's Auto
+    /// Rotate does.
+    private func drawFitted(_ page: CGPDFPage, in ctx: CGContext) {
+        let target = printableRect
+        let shown = PrintJob.shownSize(of: page)
+        let turn = shown.width != shown.height &&
+            (shown.width > shown.height) != (target.width > target.height)
+        let footprint = turn
+            ? CGSize(width: shown.height, height: shown.width)
+            : shown
+        let scale = min(
+            1.0,
+            target.width / footprint.width,
+            target.height / footprint.height
+        )
+        let box = page.getBoxRect(.cropBox)
+        ctx.saveGState()
+        ctx.translateBy(x: target.midX, y: target.midY)
+        // From here on y grows upwards, as in the PDF.
+        ctx.scaleBy(x: scale, y: -scale)
+        if turn {
+            ctx.rotate(by: .pi / 2)
+        }
+        // /Rotate turns the page clockwise.
+        ctx.rotate(by: -CGFloat(page.rotationAngle) * .pi / 180)
+        ctx.translateBy(x: -box.midX, y: -box.midY)
+        ctx.clip(to: box)
+        ctx.drawPDFPage(page)
+        ctx.restoreGState()
+    }
+
+    func cancelJob(_ error: String?, for request: LayoutRequest? = nil) {
         if dynamic {
-            semaphore.signal()
+            if isLatest(request) {
+                pdfDocument = nil
+            }
+            finish(request, succeeded: false)
         } else {
+            pdfDocument = nil
             printing.onCompleted(printJob: self, completed: false, error: error as NSString?)
         }
     }
 
-    func setDocument(_ data: Data?) {
+    private static func loadDocument(_ data: Data?) -> CGPDFDocument? {
         // An empty or malformed document must not crash: CGDataProvider returns
         // nil for empty data, and CGPDFDocument returns nil for invalid data.
-        if let data, !data.isEmpty, let dataProvider = CGDataProvider(data: data as CFData) {
-            pdfDocument = CGPDFDocument(dataProvider)
-        } else {
-            pdfDocument = nil
+        guard let data, !data.isEmpty, let dataProvider = CGDataProvider(data: data as CFData) else {
+            return nil
         }
+        return CGPDFDocument(dataProvider)
+    }
 
+    func setDocument(_ data: Data?, for request: LayoutRequest? = nil) {
         if dynamic {
-            // Unblock the thread waiting in numberOfPages
-            semaphore.signal()
+            let document = PrintJob.loadDocument(data)
+            if isLatest(request) {
+                pdfDocument = document
+            }
+            // Unblock the callers waiting in numberOfPages
+            finish(request, succeeded: document != nil)
             return
         }
+
+        pdfDocument = PrintJob.loadDocument(data)
 
         if pdfDocument == nil {
             printing.onCompleted(printJob: self, completed: false, error: "Unable to load the PDF document")
             return
+        }
+
+        // The paper turns with the first page, so a wide document prints
+        // landscape; drawFitted turns the pages that differ.
+        if let first = pdfDocument?.page(at: 1) {
+            let shown = PrintJob.shownSize(of: first)
+            orientation = shown.width > shown.height ? .landscape : .portrait
         }
 
         DispatchQueue.main.async { [self] in
@@ -151,8 +373,7 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
 
     override public var numberOfPages: Int {
         if dynamic {
-            printing.onLayout(
-                printJob: self,
+            let params = LayoutParams(
                 width: paperRect.size.width,
                 height: paperRect.size.height,
                 marginLeft: printableRect.origin.x,
@@ -160,9 +381,21 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
                 marginRight: paperRect.size.width - (printableRect.origin.x + printableRect.size.width),
                 marginBottom: paperRect.size.height - (printableRect.origin.y + printableRect.size.height)
             )
-
-            // Block the main thread, waiting for a document
-            semaphore.wait()
+            if let (request, isNew) = layoutRequest(for: params) {
+                if isNew {
+                    printing.onLayout(
+                        printJob: self,
+                        request: request,
+                        width: params.width,
+                        height: params.height,
+                        marginLeft: params.marginLeft,
+                        marginTop: params.marginTop,
+                        marginRight: params.marginRight,
+                        marginBottom: params.marginBottom
+                    )
+                }
+                wait(for: request)
+            }
         }
 
         return pdfDocument?.numberOfPages ?? 0
@@ -305,8 +538,14 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
             return
         }
 
-        let activityViewController = UIActivityViewController(activityItems: [fileURL, body as Any], applicationActivities: nil)
-        activityViewController.setValue(subject, forKey: "subject")
+        var items: [Any] = [fileURL]
+        if let body, !body.isEmpty {
+            items.append(body)
+        }
+        let activityViewController = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let subject, !subject.isEmpty {
+            activityViewController.setValue(subject, forKey: "subject")
+        }
         if UIDevice.current.userInterfaceIdiom == .pad {
             let controller: UIViewController? = PrintJob.sceneKeyWindow()?.rootViewController
             activityViewController.popoverPresentationController?.sourceView = controller?.view
@@ -433,16 +672,14 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
             for pageNum in pages ?? Array(0 ... pageCount - 1) {
                 guard let page = document.page(at: pageNum + 1) else { continue }
                 let angle = CGFloat(page.rotationAngle) * CGFloat.pi / -180
-                let rect = page.getBoxRect(.mediaBox)
                 let rectCrop = page.getBoxRect(.cropBox)
-                let diffHeight = rectCrop.height - rect.height
-                let diffWidth = rectCrop.width - rect.width
                 let width = Int(abs((cos(angle) * rectCrop.width + sin(angle) * rectCrop.height) * scale))
                 let height = Int(abs((cos(angle) * rectCrop.height + sin(angle) * rectCrop.width) * scale))
                 let stride = width * 4
-                var data = Data(repeating: 0, count: stride * height)
+                var rawData = Data(repeating: 0, count: stride * height)
+                var cgImage: CGImage?
 
-                data.withUnsafeMutableBytes { (outputBytes: UnsafeMutableRawBufferPointer) in
+                rawData.withUnsafeMutableBytes { (outputBytes: UnsafeMutableRawBufferPointer) in
                     let rgb = CGColorSpaceCreateDeviceRGB()
                     let context = CGContext(
                         data: outputBytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
@@ -458,14 +695,38 @@ public class PrintJob: UIPrintPageRenderer, UIPrintInteractionControllerDelegate
                         context!.translateBy(x: CGFloat(width) / 2, y: CGFloat(height) / 2)
                         context!.scaleBy(x: scale, y: scale)
                         context!.rotate(by: angle)
-                        context!.translateBy(x: -rectCrop.width / 2, y: -rectCrop.height / 2)
-                        context!.translateBy(x: diffWidth, y: diffHeight)
+                        // drawPDFPage draws in PDF user space with no offset for the
+                        // crop box, so center on the crop box itself: its origin is
+                        // not always (0, 0), nor at the top right of the media box.
+                        context!.translateBy(x: -rectCrop.midX, y: -rectCrop.midY)
                         context!.drawPDFPage(page)
+                        cgImage = context!.makeImage()
+                    }
+                }
+
+                // Compress to PNG (lossless) right after rendering, instead of shipping
+                // the raw ARGB buffer across the MethodChannel. Mirrors the Android fix:
+                // avoids a multi-ten-megabyte uncompressed allocation per page crossing
+                // the channel. Falls back to the raw buffer if encoding somehow fails.
+                var pngData: Data?
+                if let cgImage = cgImage {
+                    let mutableData = NSMutableData()
+                    if let destination = CGImageDestinationCreateWithData(mutableData, kUTTypePNG, 1, nil) {
+                        CGImageDestinationAddImage(destination, cgImage, nil)
+                        if CGImageDestinationFinalize(destination) {
+                            pngData = mutableData as Data
+                        }
                     }
                 }
 
                 DispatchQueue.main.sync {
-                    self.printing.onPageRasterized(printJob: self, imageData: data, width: width, height: height)
+                    self.printing.onPageRasterized(
+                        printJob: self,
+                        imageData: pngData ?? rawData,
+                        width: width,
+                        height: height,
+                        isPng: pngData != nil
+                    )
                 }
             }
 

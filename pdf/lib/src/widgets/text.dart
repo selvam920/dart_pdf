@@ -63,6 +63,9 @@ abstract class _Span {
 
   double get width;
 
+  /// How far the layout moved the pen past this span
+  double get advance;
+
   double get height;
 
   @override
@@ -259,6 +262,25 @@ class _TextDecoration {
   }
 }
 
+/// The word-split pattern, hoisted so layout does not rebuild it per line.
+final RegExp _splitWhitespace = RegExp(r'\s');
+
+/// Whether [s] is entirely printable ASCII with no space — text that cannot
+/// contain a word or line break under `\n` and [_splitWhitespace]. Kept
+/// deliberately narrower than "no ASCII whitespace": `\s` also matches
+/// Unicode whitespace such as U+00A0 and U+2000–U+200A, so any code unit
+/// outside printable ASCII disqualifies the string rather than risk
+/// reclassifying an exotic space as a word character.
+bool _isSingleAsciiWord(String s) {
+  for (var i = 0; i < s.length; i++) {
+    final c = s.codeUnitAt(i);
+    if (c <= 0x20 || c >= 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class _Word extends _Span {
   _Word(this.text, TextStyle style, this.metrics) : super(style);
 
@@ -274,6 +296,9 @@ class _Word extends _Span {
 
   @override
   double get width => metrics.width;
+
+  @override
+  double get advance => metrics.advanceWidth;
 
   @override
   double get height => metrics.maxHeight;
@@ -341,6 +366,9 @@ class _WidgetSpan extends _Span {
 
   @override
   double get width => widget.box!.width;
+
+  @override
+  double get advance => left + width;
 
   @override
   double get height => widget.box!.height;
@@ -605,7 +633,7 @@ class _Line {
         for (final span in spans) {
           span.offset = PdfPoint(
             isRTL
-                ? delta - x - (span.offset.x + span.width)
+                ? delta - x - (span.offset.x + span.advance)
                 : span.offset.x + x,
             span.offset.y - baseline,
           );
@@ -618,7 +646,7 @@ class _Line {
     if (isRTL) {
       for (final span in spans) {
         span.offset = PdfPoint(
-          delta - (span.offset.x + span.width),
+          delta - (span.offset.x + span.advance),
           span.offset.y - baseline,
         );
       }
@@ -823,10 +851,13 @@ class RichText extends Widget with SpanningWidget {
 
         final font = style!.font!.getFont(context);
 
-        var text = span.text!.runes.toList();
+        final runes = span.text!.runes.toList();
+        var fragmentStart = 0;
 
-        for (var index = 0; index < text.length; index++) {
-          final rune = text[index];
+        // Keep one immutable rune list. Repeatedly slicing off an unsupported
+        // rune otherwise copies the entire remaining tail (quadratic work).
+        for (var index = 0; index < runes.length; index++) {
+          final rune = runes[index];
           const spaces = {
             0x0a,
             0x09,
@@ -852,10 +883,11 @@ class RichText extends Widget with SpanningWidget {
           }
 
           if (!font.isRuneSupported(rune)) {
-            if (index > 0) {
+            if (index > fragmentStart) {
               spans.add(
                 _addText(
-                  text: text,
+                  text: runes,
+                  start: fragmentStart,
                   end: index,
                   style: style,
                   baseline: span.baseline,
@@ -915,14 +947,14 @@ class RichText extends Widget with SpanningWidget {
                 return true;
               }());
             }
-            text = text.sublist(index + 1);
-            index = -1;
+            fragmentStart = index + 1;
           }
         }
 
         spans.add(
           _addText(
-            text: text,
+            text: runes,
+            start: fragmentStart,
             style: style,
             baseline: span.baseline,
             annotation: annotation,
@@ -991,18 +1023,34 @@ class RichText extends Widget with SpanningWidget {
           final space =
               font.stringMetrics(' ') * (style.fontSize! * textScaleFactor);
 
-          final spanLines =
-              (useArabic && _textDirection == TextDirection.rtl
-                      ? arabic.convert(span.text!)
-                      : useBidi && _textDirection == TextDirection.rtl
-                      ? bidi.logicalToVisual(span.text!)
-                      : span.text)!
-                  .split('\n');
+          final spanText = (useArabic && _textDirection == TextDirection.rtl
+              ? arabic.convert(span.text!)
+              : useBidi && _textDirection == TextDirection.rtl
+              ? bidi.logicalToVisual(span.text!)
+              : span.text)!;
+          // Fast path: a run of printable ASCII with no space is one word on
+          // one line, so both splits — and the regex engine behind the word
+          // split — can be skipped. Serial numbers and ticket numbers, the
+          // strings a document lays out by the hundreds of thousands, all
+          // qualify. Anything outside printable ASCII goes through the full
+          // split: `\s` matches Unicode whitespace (U+00A0, U+2000…) that a
+          // byte scan must not quietly reclassify as a word character. A
+          // custom [lineSplitter] must see every line, so it disables the
+          // fast path too.
+          final singleWord =
+              lineSplitter == null && _isSingleAsciiWord(spanText);
+          final spanLines = singleWord
+              ? <String>[spanText]
+              : spanText.split('\n');
 
           for (var line = 0; line < spanLines.length; line++) {
-            final words =
-                lineSplitter?.call(spanLines[line]) ??
-                spanLines[line].split(RegExp(r'\s'));
+            // Always a fresh list: an overflowing word is split in place
+            // below (words.insert), and aliasing spanLines would turn the
+            // remainder into an extra line.
+            final words = singleWord
+                ? <String>[spanText]
+                : lineSplitter?.call(spanLines[line]) ??
+                      spanLines[line].split(_splitWhitespace);
             for (var index = 0; index < words.length; index++) {
               final word = words[index];
 

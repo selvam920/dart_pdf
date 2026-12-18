@@ -22,6 +22,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <tchar.h>
+#include <algorithm>
 #include <cmath>
 #include <codecvt>
 #include <fstream>
@@ -111,135 +112,212 @@ static short matchStandardPaperSize(double widthPt, double heightPt) {
 PrintJob::PrintJob(Printing* printing, int index)
     : printing{printing}, index{index} {}
 
+// A paper name takes up to 64 characters, which are not always terminated or
+// padded with null characters.
+const auto paperNameLength = 64;
+
+// The paper that has the size of the page, in either orientation.
+static const Paper* findPaper(const std::vector<Paper>& papers,
+                              double width,
+                              double height) {
+  const auto tolerance = pdfDpi / 25.4;  // 1 mm
+  for (const auto& paper : papers) {
+    if ((fabs(paper.width - width) < tolerance &&
+         fabs(paper.height - height) < tolerance) ||
+        (fabs(paper.width - height) < tolerance &&
+         fabs(paper.height - width) < tolerance)) {
+      return &paper;
+    }
+  }
+  return nullptr;
+}
+
+// Whether a page of width by height is turned on paper.
+static bool isLandscapeOn(const Paper& paper, double width, double height) {
+  return (width > height) != (paper.width > paper.height);
+}
+
+// The default settings of the printer driver with paperId selected. Starting
+// from the defaults keeps the settings that are specific to the driver, such as
+// borderless printing. Returns nullptr and sets error when the printer cannot
+// be opened or the driver does not accept the paper.
+static DEVMODE* devModeForPaper(const std::string& printer,
+                                short paperId,
+                                bool landscape,
+                                std::string& error) {
+  auto name = fromUtf8(printer);
+  auto device = const_cast<LPWSTR>(name.c_str());
+  HANDLE hPrinter = nullptr;
+  if (!OpenPrinter(device, &hPrinter, nullptr)) {
+    error = "Unable to open printer " + printer;
+    return nullptr;
+  }
+
+  DEVMODE* dm = nullptr;
+  auto size =
+      DocumentProperties(nullptr, hPrinter, device, nullptr, nullptr, 0);
+  if (size > 0) {
+    dm = static_cast<DEVMODE*>(GlobalAlloc(GMEM_FIXED, size));
+  }
+
+  if (!dm || DocumentProperties(nullptr, hPrinter, device, dm, nullptr,
+                                DM_OUT_BUFFER) != IDOK) {
+    error = "Unable to read the settings of printer " + printer;
+  } else {
+    dm->dmFields |= DM_PAPERSIZE | DM_ORIENTATION;
+    dm->dmFields &= ~(DM_PAPERLENGTH | DM_PAPERWIDTH);
+    dm->dmPaperSize = paperId;
+    dm->dmOrientation = landscape ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+
+    // Let the driver validate the paper and update its own settings to match.
+    // A driver can also replace a paper it does not accept by another one.
+    if (DocumentProperties(nullptr, hPrinter, device, dm, dm,
+                           DM_IN_BUFFER | DM_OUT_BUFFER) != IDOK) {
+      error = "The printer driver rejected paper " + std::to_string(paperId);
+    } else if (dm->dmPaperSize != paperId) {
+      error = "The printer driver replaced paper " + std::to_string(paperId) +
+              " by paper " + std::to_string(dm->dmPaperSize);
+    }
+  }
+
+  if (!error.empty() && dm) {
+    GlobalFree(dm);
+    dm = nullptr;
+  }
+
+  ClosePrinter(hPrinter);
+  return dm;
+}
+
+// The settings to print a page of width by height, in points, with printer.
+// An empty printer stands for the one the print dialog will select, and papers
+// holds the papers of printer, if known. Returns nullptr to let the driver use
+// its own defaults.
+static DEVMODE* devModeForPage(const std::string& printer,
+                               const std::vector<Paper>& papers,
+                               double width,
+                               double height,
+                               bool usePrinterSettings,
+                               bool isRollPaper) {
+  const std::size_t dmSize = sizeof(DEVMODE);
+  std::size_t dmExtra = 0;
+  if (!printer.empty()) {
+    // Returns -1 when the printer cannot be queried.
+    auto extra = DeviceCapabilities(fromUtf8(printer).c_str(), NULL, DC_EXTRA,
+                                    NULL, NULL);
+    if (extra > 0) {
+      dmExtra = static_cast<std::size_t>(extra);
+    }
+  }
+
+  DEVMODE* dm = nullptr;
+  if (usePrinterSettings && !printer.empty()) {
+    // Start from the printer's default configuration (quality, tray, colour,
+    // etc.) and only override the paper below.
+    HANDLE hPrinter = nullptr;
+    auto wPrinter = fromUtf8(printer);
+    auto device = const_cast<LPWSTR>(wPrinter.c_str());
+    if (OpenPrinter(device, &hPrinter, nullptr)) {
+      LONG needed =
+          DocumentProperties(nullptr, hPrinter, device, nullptr, nullptr, 0);
+      if (needed > 0) {
+        auto defaultDm = static_cast<DEVMODE*>(GlobalAlloc(GMEM_FIXED, needed));
+        if (defaultDm && DocumentProperties(nullptr, hPrinter, device,
+                                            defaultDm, nullptr,
+                                            DM_OUT_BUFFER) == IDOK) {
+          dm = defaultDm;
+        } else if (defaultDm) {
+          GlobalFree(defaultDm);
+        }
+      }
+      ClosePrinter(hPrinter);
+    }
+  }
+
+  if (!dm) {
+    if (usePrinterSettings && !isRollPaper) {
+      // No printer specified or no defaults: let CreateDC / PrintDlg use the
+      // driver's built-in defaults.
+      return nullptr;
+    }
+    dm = static_cast<DEVMODE*>(GlobalAlloc(GMEM_FIXED, dmSize + dmExtra));
+    if (!dm) {
+      return nullptr;
+    }
+    ZeroMemory(dm, dmSize + dmExtra);
+    dm->dmSize = (WORD)dmSize;
+    dm->dmDriverExtra = (WORD)dmExtra;
+  }
+
+  if (isRollPaper) {
+    // Roll/continuous paper: use the width of the page; the height is set
+    // per page in writeJob via ResetDC.
+    dm->dmFields |= DM_ORIENTATION | DM_PAPERLENGTH | DM_PAPERWIDTH;
+    dm->dmFields &= ~DM_PAPERSIZE;
+    dm->dmOrientation = DMORIENT_PORTRAIT;
+    dm->dmPaperWidth = static_cast<short>(round(width * 254 / pdfDpi));
+    dm->dmPaperLength = dm->dmPaperWidth;  // Initial square size
+    return dm;
+  }
+
+  // Many drivers ignore a custom paper size, and handle DM_PAPERSIZE with
+  // DM_ORIENTATION far more reliably: prefer a paper of the printer that has
+  // the size of the page, then a standard paper.
+  short paperSize = 0;
+  auto landscape = width > height;
+  if (auto known = findPaper(papers, width, height)) {
+    paperSize = static_cast<short>(std::stoi(known->id));
+    landscape = isLandscapeOn(*known, width, height);
+  } else {
+    paperSize = matchStandardPaperSize(width, height);
+  }
+
+  if (paperSize > 0) {
+    dm->dmFields |= DM_ORIENTATION | DM_PAPERSIZE;
+    dm->dmFields &= ~(DM_PAPERLENGTH | DM_PAPERWIDTH);
+    dm->dmPaperSize = paperSize;
+  } else {
+    // Custom paper: pass explicit dimensions in portrait form.
+    dm->dmFields |= DM_ORIENTATION | DM_PAPERLENGTH | DM_PAPERWIDTH;
+    dm->dmFields &= ~DM_PAPERSIZE;
+    dm->dmPaperWidth =
+        static_cast<short>(round((std::min)(width, height) * 254 / pdfDpi));
+    dm->dmPaperLength =
+        static_cast<short>(round((std::max)(width, height) * 254 / pdfDpi));
+  }
+  dm->dmOrientation = landscape ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+  return dm;
+}
+
 bool PrintJob::printPdf(const std::string& name,
                         std::string printer,
                         double width,
                         double height,
                         bool usePrinterSettings,
-                        bool windowsModernDialog) {
+                        bool windowsModernDialog,
+                        HWND requestedOwner,
+                        bool explicitOwner,
+                        const std::string& paper) {
   documentName = name;
   isRollPaper = std::isinf(height) || std::isinf(width);
 
-  std::size_t dmSize = sizeof(DEVMODE);
-  std::size_t dmExtra = 0;
-
-  if (!printer.empty()) {
-    dmExtra = DeviceCapabilities(fromUtf8(printer).c_str(), NULL, DC_EXTRA,
-                                 NULL, NULL);
+  explicitOwnerWindow = explicitOwner;
+  auto owner = explicitOwner ? requestedOwner : printing->getWindow();
+  DWORD ownerProcess = 0;
+  if (explicitOwner)
+    GetWindowThreadProcessId(owner, &ownerProcess);
+  if (explicitOwner && (!IsWindow(owner) || !IsWindowVisible(owner) ||
+                        ownerProcess != GetCurrentProcessId())) {
+    printing->onCompleted(this, false, "");
+    return false;
   }
-
-  auto dm = static_cast<DEVMODE*>(GlobalAlloc(0, dmSize + dmExtra));
-
-  if (usePrinterSettings) {
-    // Use the printer's default configuration (paper size, margins, etc.)
-    // without overriding anything — honour whatever the driver reports.
-    bool gotDefaults = false;
-    if (!printer.empty()) {
-      HANDLE hPrinter = nullptr;
-      auto wPrinter = fromUtf8(printer);
-      if (OpenPrinter(const_cast<LPWSTR>(wPrinter.c_str()), &hPrinter,
-                      nullptr)) {
-        LONG needed = DocumentProperties(
-            nullptr, hPrinter, const_cast<LPWSTR>(wPrinter.c_str()), nullptr,
-            nullptr, 0);
-        if (needed > 0) {
-          auto defaultDm = static_cast<DEVMODE*>(GlobalAlloc(0, needed));
-          if (defaultDm &&
-              DocumentProperties(nullptr, hPrinter,
-                                 const_cast<LPWSTR>(wPrinter.c_str()),
-                                 defaultDm, nullptr,
-                                 DM_OUT_BUFFER) == IDOK) {
-            GlobalFree(dm);
-            dm = defaultDm;
-            gotDefaults = true;
-          } else {
-            GlobalFree(defaultDm);
-          }
-        }
-        ClosePrinter(hPrinter);
-      }
-    }
-    if (isRollPaper) {
-      // Roll paper always needs explicit width; the height is set per-page
-      // in writeJob via ResetDC.
-      if (!gotDefaults) {
-        ZeroMemory(dm, sizeof(DEVMODE));
-        dm->dmSize = (WORD)dmSize;
-        dm->dmDriverExtra = (WORD)dmExtra;
-      }
-      dm->dmFields |= DM_ORIENTATION | DM_PAPERLENGTH | DM_PAPERWIDTH;
-      dm->dmFields &= ~DM_PAPERSIZE;
-      dm->dmOrientation = DMORIENT_PORTRAIT;
-      dm->dmPaperWidth = static_cast<short>(round(width * 254 / pdfDpi));
-      dm->dmPaperLength = dm->dmPaperWidth;  // Initial square size
-    } else if (gotDefaults) {
-      // Keep the printer's driver settings (quality, tray, colour, etc.)
-      // but override the paper size and orientation to match the requested
-      // page format so the correct media is selected.
-      auto paperSize = matchStandardPaperSize(width, height);
-      if (paperSize > 0) {
-        dm->dmFields |= DM_ORIENTATION | DM_PAPERSIZE;
-        dm->dmFields &= ~(DM_PAPERLENGTH | DM_PAPERWIDTH);
-        dm->dmPaperSize = paperSize;
-        dm->dmOrientation =
-            (width > height) ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
-      } else {
-        dm->dmFields |= DM_ORIENTATION | DM_PAPERLENGTH | DM_PAPERWIDTH;
-        dm->dmFields &= ~DM_PAPERSIZE;
-        auto shortSide = static_cast<short>(
-            round((std::min)(width, height) * 254 / pdfDpi));
-        auto longSide = static_cast<short>(
-            round((std::max)(width, height) * 254 / pdfDpi));
-        dm->dmPaperWidth = shortSide;
-        dm->dmPaperLength = longSide;
-        dm->dmOrientation =
-            (width > height) ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
-      }
-    } else {
-      // No printer specified or couldn't retrieve defaults — pass nullptr
-      // so CreateDC / PrintDlg uses the driver's built-in defaults.
-      GlobalFree(dm);
-      dm = nullptr;
-    }
-  } else {
-    ZeroMemory(dm, dmSize + dmExtra);
-    dm->dmSize = (WORD)dmSize;
-    dm->dmDriverExtra = (WORD)dmExtra;
-    if (isRollPaper) {
-      // Roll/continuous paper: use width from PdfPageFormat, height set per-page
-      dm->dmFields = DM_ORIENTATION | DM_PAPERLENGTH | DM_PAPERWIDTH;
-      dm->dmOrientation = DMORIENT_PORTRAIT;
-      dm->dmPaperWidth = static_cast<short>(round(width * 254 / pdfDpi));
-      dm->dmPaperLength = dm->dmPaperWidth;  // Initial square size
-    } else {
-      auto paperSize = matchStandardPaperSize(width, height);
-      if (paperSize > 0) {
-        // Use the named paper size — drivers handle DM_PAPERSIZE with
-        // DM_ORIENTATION far more reliably than custom dimensions.
-        dm->dmFields = DM_ORIENTATION | DM_PAPERSIZE;
-        dm->dmPaperSize = paperSize;
-        dm->dmOrientation =
-            (width > height) ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
-      } else {
-        // Custom paper: pass explicit dimensions in portrait form.
-        dm->dmFields = DM_ORIENTATION | DM_PAPERLENGTH | DM_PAPERWIDTH;
-        auto shortSide = static_cast<short>(
-            round((std::min)(width, height) * 254 / pdfDpi));
-        auto longSide = static_cast<short>(
-            round((std::max)(width, height) * 254 / pdfDpi));
-        dm->dmPaperWidth = shortSide;
-        dm->dmPaperLength = longSide;
-        dm->dmOrientation =
-            (width > height) ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
-      }
-    }
-  }
-
-  // nullptr when the engine has no view; both dialogs then keep the owner
-  // they had before.
-  auto owner = printing->getWindow();
+  ownerWindow = owner;
 
   if (printer.empty()) {
+    // nullptr uses the default driver config.
+    auto dm = devModeForPage(printer, {}, width, height, usePrinterSettings,
+                             isRollPaper);
+
     if (windowsModernDialog) {
       // --- MODERN OPTION (PrintDlgEx) ---
       PRINTDLGEX pdx = {0};
@@ -317,26 +395,89 @@ bool PrintJob::printPdf(const std::string& name,
       hDevNames = pd.hDevNames;
     }
   } else {
-    hDC = CreateDC(TEXT("WINSPOOL"), fromUtf8(printer).c_str(), nullptr, dm);
-    if (!hDC) {
-      // A named printer that cannot be opened — renamed, removed, or offline.
-      // Returning without reporting left the Dart Future pending forever.
-      if (dm) {
-        GlobalFree(dm);
+    // DeviceCapabilities and CreateDC load the printer driver, which can take
+    // seconds.
+    printing->runOnWorker([this, printer, width, height, usePrinterSettings,
+                           paper] {
+      printerName = fromUtf8(printer);
+      DEVMODE* dm = nullptr;
+      if (!paper.empty()) {
+        // A paper from listPaperSizes, with the other settings of the driver.
+        auto papers = listPaperSizes(printer);
+        if (papers.empty()) {
+          printing->onCompleted(
+              this, false, "Unable to list the papers of printer " + printer);
+          delete this;
+          return;
+        }
+
+        auto selected =
+            std::find_if(papers.begin(), papers.end(),
+                         [&paper](const Paper& p) { return p.id == paper; });
+        if (selected == papers.end()) {
+          printing->onCompleted(this, false,
+                                "The printer has no paper with id " + paper);
+          delete this;
+          return;
+        }
+
+        auto error = std::string{};
+        dm = devModeForPaper(printer,
+                             static_cast<short>(std::stoi(selected->id)),
+                             isLandscapeOn(*selected, width, height), error);
+        if (!dm) {
+          printing->onCompleted(this, false, error);
+          delete this;
+          return;
+        }
+      } else {
+        dm = devModeForPage(printer, listPaperSizes(printer), width, height,
+                            usePrinterSettings, isRollPaper);
       }
-      printing->onCompleted(this, false, "Unable to open the printer");
-      return false;
-    }
-    hDevMode = dm;
-    hDevNames = nullptr;
+      hDC = CreateDC(TEXT("WINSPOOL"), printerName.c_str(), nullptr, dm);
+      if (!hDC) {
+        if (dm) {
+          GlobalFree(dm);
+        }
+        printing->onCompleted(this, false, "Unable to open printer " + printer);
+        delete this;
+        return;
+      }
+      hDevMode = dm;
+      hDevNames = nullptr;
+      printing->runOnPlatform([this] { sendLayout(); });
+    });
+    return true;
   }
 
+  if (auto names = static_cast<DEVNAMES*>(GlobalLock(hDevNames))) {
+    auto strings = reinterpret_cast<wchar_t*>(names);
+    printerName = strings + names->wDeviceOffset;
+    outputPort = strings + names->wOutputOffset;
+    GlobalUnlock(hDevNames);
+  }
+
+  sendLayout();
+  return true;
+}
+
+void PrintJob::sendLayout() {
   auto dpiX = static_cast<double>(GetDeviceCaps(hDC, LOGPIXELSX)) / pdfDpi;
   auto dpiY = static_cast<double>(GetDeviceCaps(hDC, LOGPIXELSY)) / pdfDpi;
   auto pageWidth =
       static_cast<double>(GetDeviceCaps(hDC, PHYSICALWIDTH)) / dpiX;
   auto pageHeight =
       static_cast<double>(GetDeviceCaps(hDC, PHYSICALHEIGHT)) / dpiY;
+  // A DC whose driver reports no device metrics returns 0 here: the page
+  // size would reach onLayout as NaN or infinity, and nothing could print.
+  if (!(dpiX > 0) || !(dpiY > 0) || !(pageWidth > 0) || !(pageHeight > 0)) {
+    printing->onCompleted(this, false, "Unable to read the printer page size");
+    DeleteDC(hDC);
+    GlobalFree(hDevNames);
+    GlobalFree(hDevMode);
+    delete this;
+    return;
+  }
   auto printableWidth = static_cast<double>(GetDeviceCaps(hDC, HORZRES)) / dpiX;
   auto printableHeight =
       static_cast<double>(GetDeviceCaps(hDC, VERTRES)) / dpiY;
@@ -357,7 +498,6 @@ bool PrintJob::printPdf(const std::string& name,
     printing->onLayout(this, pageWidth, pageHeight, marginLeft, marginTop,
                        marginRight, marginBottom);
   }
-  return true;
 }
 
 std::vector<Printer> PrintJob::listPrinters() {
@@ -406,7 +546,56 @@ std::vector<Printer> PrintJob::listPrinters() {
   return printers;
 }
 
+std::vector<Paper> PrintJob::listPaperSizes(const std::string& printer) {
+  auto papers = std::vector<Paper>{};
+  auto device = fromUtf8(printer);
+
+  // The buffers are sized by the first call. DeviceCapabilities takes no
+  // buffer size, so this relies on the driver reporting the same papers for
+  // each call.
+  auto count =
+      DeviceCapabilities(device.c_str(), nullptr, DC_PAPERS, nullptr, nullptr);
+  if (count <= 0) {
+    return papers;
+  }
+
+  auto ids = std::vector<WORD>(count);
+  auto names = std::vector<WCHAR>(count * paperNameLength);
+  auto sizes = std::vector<POINT>(count);
+
+  if (DeviceCapabilities(device.c_str(), nullptr, DC_PAPERS,
+                         reinterpret_cast<LPWSTR>(ids.data()),
+                         nullptr) != count ||
+      DeviceCapabilities(device.c_str(), nullptr, DC_PAPERNAMES, names.data(),
+                         nullptr) != count ||
+      DeviceCapabilities(device.c_str(), nullptr, DC_PAPERSIZE,
+                         reinterpret_cast<LPWSTR>(sizes.data()),
+                         nullptr) != count) {
+    return papers;
+  }
+
+  for (auto i = 0; i < count; i++) {
+    // Sizes are in tenths of a millimeter. Some drivers list reserved papers
+    // without a size.
+    if (sizes[i].x <= 0 || sizes[i].y <= 0) {
+      continue;
+    }
+
+    auto nameStart = names.data() + i * paperNameLength;
+    auto paperName =
+        std::wstring{nameStart, wcsnlen(nameStart, paperNameLength)};
+
+    papers.push_back(Paper{std::to_string(ids[i]), toUtf8(paperName),
+                           sizes[i].x * pdfDpi / 254.0,
+                           sizes[i].y * pdfDpi / 254.0});
+  }
+
+  return papers;
+}
+
 void PrintJob::writeJob(std::vector<uint8_t> data) {
+  const std::lock_guard<std::mutex> lock{Printing::pdfiumMutex};
+
   auto dpiX = static_cast<double>(GetDeviceCaps(hDC, LOGPIXELSX)) / pdfDpi;
   auto dpiY = static_cast<double>(GetDeviceCaps(hDC, LOGPIXELSY)) / pdfDpi;
 
@@ -417,13 +606,19 @@ void PrintJob::writeJob(std::vector<uint8_t> data) {
 
   auto docName = fromUtf8(documentName);
   docInfo.lpszDocName = docName.c_str();
+  docInfo.lpszOutput = outputFile.empty() ? nullptr : outputFile.c_str();
+
+  Printing::initLibrary();
 
   // StartDoc fails when the spooler refuses the job: printer offline, access
-  // denied, out of disk. Everything below would then draw into a dead DC and
-  // the job would still be reported to Dart as printed.
+  // denied, out of disk, or the user cancelled the output file prompt.
+  // Everything below would then draw into a dead DC and the job would still be
+  // reported to Dart as printed.
   if (StartDoc(hDC, &docInfo) <= 0) {
-    releaseHandles();
-    printing->onCompleted(this, false, "Unable to start the print job");
+    auto error = GetLastError();
+    cancelJob(error == ERROR_CANCELLED || error == ERROR_PRINT_CANCELLED
+                  ? ""
+                  : "Unable to start the print job");
     return;
   }
 
@@ -567,6 +762,86 @@ void PrintJob::cancelJob(const std::string& error) {
   printing->onCompleted(this, false, error);
 }
 
+// Ports on which StartDoc asks the user for a file name.
+static bool isFilePort(const std::wstring& port) {
+  return _wcsicmp(port.c_str(), L"PORTPROMPT:") == 0 ||
+         _wcsicmp(port.c_str(), L"FILE:") == 0;
+}
+
+std::wstring PrintJob::outputFileExtension() {
+  if (!outputPort.empty() && !isFilePort(outputPort)) {
+    return L"";
+  }
+
+  auto port = outputPort;
+  std::wstring driver;
+  HANDLE hPrinter;
+  if (OpenPrinter(printerName.data(), &hPrinter, nullptr)) {
+    DWORD needed = 0;
+    GetPrinter(hPrinter, 2, nullptr, 0, &needed);
+    auto buffer = std::vector<BYTE>(needed);
+    if (needed > 0 && GetPrinter(hPrinter, 2, buffer.data(), needed, &needed)) {
+      auto info = reinterpret_cast<PRINTER_INFO_2*>(buffer.data());
+      if (port.empty() && info->pPortName) {
+        port = info->pPortName;
+      }
+      if (info->pDriverName) {
+        driver = info->pDriverName;
+        CharUpperBuff(driver.data(), static_cast<DWORD>(driver.size()));
+      }
+    }
+    ClosePrinter(hPrinter);
+  }
+
+  if (!isFilePort(port)) {
+    return L"";
+  }
+  if (driver.find(L"PDF") != std::wstring::npos) {
+    return L"pdf";
+  }
+  if (driver.find(L"XPS") != std::wstring::npos) {
+    return L"oxps";
+  }
+  return L"prn";
+}
+
+bool PrintJob::askOutputFile(const std::wstring& extension) {
+  wchar_t file[MAX_PATH] = {};
+  auto name = fromUtf8(documentName);
+  for (auto& c : name) {
+    if (wcschr(L"\\/:*?\"<>|", c)) {
+      c = L'_';
+    }
+  }
+  wcsncpy_s(file, name.c_str(), _TRUNCATE);
+
+  auto pattern = L"*." + extension;
+  auto filter =
+      pattern + L'\0' + pattern + L'\0' + L"*.*" + L'\0' + L"*.*" + L'\0';
+
+  OPENFILENAME ofn{};
+  ofn.lStructSize = sizeof(ofn);
+  // The window may have been deactivated, or closed, while the job was
+  // spooling.
+  if (explicitOwnerWindow &&
+      (!IsWindow(ownerWindow) || !IsWindowVisible(ownerWindow))) {
+    return false;
+  }
+  ofn.hwndOwner = IsWindow(ownerWindow) ? ownerWindow : printing->getWindow();
+  ofn.lpstrFilter = filter.c_str();
+  ofn.lpstrFile = file;
+  ofn.nMaxFile = MAX_PATH;
+  ofn.lpstrDefExt = extension.c_str();
+  ofn.Flags =
+      OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+  if (!GetSaveFileName(&ofn)) {
+    return false;
+  }
+
+  outputFile = file;
+  return true;
+}
+
 bool PrintJob::sharePdf(std::vector<uint8_t> data, const std::string& name) {
   TCHAR lpTempPathBuffer[MAX_PATH];
 
@@ -666,6 +941,9 @@ void PrintJob::pickPrinter(void* result) {
 void PrintJob::rasterPdf(std::vector<uint8_t> data,
                          std::vector<int> pages,
                          double scale) {
+  Printing::initLibrary();
+  const std::lock_guard<std::mutex> lock{Printing::pdfiumMutex};
+
   auto doc = FPDF_LoadMemDocument64(data.data(), data.size(), nullptr);
   if (!doc) {
     printing->onPageRasterEnd(this, "Cannot raster a malformed PDF file");
@@ -746,8 +1024,10 @@ void PrintJob::rasterPdf(std::vector<uint8_t> data,
 
 std::map<std::string, bool> PrintJob::printingInfo() {
   return std::map<std::string, bool>{
-      {"directPrint", true},     {"dynamicLayout", true}, {"canPrint", true},
-      {"canListPrinters", true}, {"canShare", true},      {"canRaster", true},
+      {"directPrint", true},       {"dynamicLayout", true},
+      {"canPrint", true},          {"canListPrinters", true},
+      {"canListPaperSizes", true}, {"canShare", true},
+      {"canRaster", true},
   };
 }
 

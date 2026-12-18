@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import '../../base/exceptions.dart';
 import '../document.dart';
 import 'object_stream.dart';
 
@@ -41,6 +42,9 @@ class PdfUnicodeCmap extends PdfObjectStream {
   static String _hex(List<int> codepoints) {
     final buffer = StringBuffer();
     for (final codepoint in codepoints) {
+      if (codepoint < 0 || codepoint > 0x10FFFF) {
+        throw PdfException('Invalid Unicode codepoint: $codepoint');
+      }
       if (codepoint > 0xFFFF) {
         final v = codepoint - 0x10000;
         buffer.write(

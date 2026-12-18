@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-import 'dart:convert';
 import 'dart:typed_data';
 
 import '../document.dart';
@@ -75,6 +74,23 @@ class PdfTtfFont extends PdfFont {
 
   final TtfParser font;
 
+  // Cache glyph index -> CID lookups for repeated text runs. Rebuild if
+  // callers append directly to the public cmap list.
+  final _cidByGlyph = <int, int>{};
+  int _indexedCmapLength = 0;
+
+  void _syncCmapIndex() {
+    final cmap = unicodeCMap.cmap;
+    if (_indexedCmapLength == cmap.length) {
+      return;
+    }
+    _cidByGlyph.clear();
+    for (var i = 0; i < cmap.length; i++) {
+      _cidByGlyph.putIfAbsent(cmap[i], () => i);
+    }
+    _indexedCmapLength = cmap.length;
+  }
+
   @override
   String get fontName => font.fontName;
 
@@ -89,8 +105,9 @@ class PdfTtfFont extends PdfFont {
 
   @override
   PdfFontMetrics glyphMetrics(int charCode, [bool? isGlyphIndex]) {
-    final g =
-        isGlyphIndex == true ? charCode : font.charToGlyphIndexMap[charCode];
+    final g = isGlyphIndex == true
+        ? charCode
+        : font.charToGlyphIndexMap[charCode];
 
     if (g == null) {
       return PdfFontMetrics.zero;
@@ -136,10 +153,9 @@ class PdfTtfFont extends PdfFont {
       glyphs.add(0);
     }
 
-    final data = TtfWriter(font).withChars(
-      glyphs,
-      unicodeToGlyph: unicodeToGlyph,
-    );
+    final data = TtfWriter(
+      font,
+    ).withChars(glyphs, unicodeToGlyph: unicodeToGlyph);
     file.buf.putBytes(data);
     file.params['/Length1'] = PdfNum(data.length);
 
@@ -227,21 +243,35 @@ class PdfTtfFont extends PdfFont {
     // reaches the glyph.
     final aligned = charIndexes.length == codepoints.length;
 
+    _syncCmapIndex();
+    const hex = '0123456789abcdef';
+
     stream.putByte(0x3c);
     for (var i = 0; i < charIndexes.length; i++) {
-      final rune = charIndexes[i];
-      var char = unicodeCMap.cmap.indexOf(rune);
-      if (char == -1) {
-        char = unicodeCMap.cmap.length;
-        unicodeCMap.cmap.add(rune);
+      final glyph = charIndexes[i];
+      var cid = _cidByGlyph[glyph];
+      if (cid == null) {
+        cid = unicodeCMap.cmap.length;
+        if (cid > 0xffff) {
+          throw StateError('A Type0 font cannot encode more than 65536 CIDs');
+        }
+        unicodeCMap.cmap.add(glyph);
+        _cidByGlyph[glyph] = cid;
+        _indexedCmapLength++;
 
-        final source = aligned ? codepoints[i] : _codepointForGlyph(rune);
+        final source = aligned ? codepoints[i] : _codepointForGlyph(glyph);
         if (source != null) {
-          unicodeCMap.unicode[char] = <int>[source];
+          unicodeCMap.unicode[cid] = <int>[source];
         }
       }
 
-      stream.putBytes(latin1.encode(char.toRadixString(16).padLeft(4, '0')));
+      // Encode the two-byte CID directly, without creating a string and a
+      // Latin-1 byte list for every character in long text exports.
+      stream
+        ..putByte(hex.codeUnitAt((cid >> 12) & 0xf))
+        ..putByte(hex.codeUnitAt((cid >> 8) & 0xf))
+        ..putByte(hex.codeUnitAt((cid >> 4) & 0xf))
+        ..putByte(hex.codeUnitAt(cid & 0xf));
     }
     stream.putByte(0x3e);
   }

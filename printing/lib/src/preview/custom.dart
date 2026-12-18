@@ -17,8 +17,8 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:pdf/pdf.dart';
 
 import '../callback.dart';
@@ -29,8 +29,10 @@ import 'raster.dart';
 
 /// Custom widget builder that's used for custom
 /// rasterized pdf pages rendering
-typedef CustomPdfPagesBuilder =
-    Widget Function(BuildContext context, List<PdfPreviewPageData> pages);
+typedef CustomPdfPagesBuilder = Widget Function(
+  BuildContext context,
+  List<PdfPreviewPageData> pages,
+);
 
 /// Flutter widget that uses the rasterized pdf pages to display a document.
 class PdfPreviewCustom extends StatefulWidget {
